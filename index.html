@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.3</title>
+    <title>英语精听播放器 v2.9.4</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1319,7 +1319,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.3</div>
+        <div class="version-tag">Build v2.9.4</div>
     </div>
 </div>
 
@@ -1502,7 +1502,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.3'
+    VERSION:         'v2.9.4'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1654,6 +1654,7 @@ function saveSession() {
             trackName: track.name,
             trackTime: audio.currentTime || 0,
             speed:     playbackRate,
+            mode:      playMode,   // v2.9.4：重开时恢复上次播放模式（列表/单曲/随机）
             ts:        Date.now()
         }));
     } catch(e) {}
@@ -1666,19 +1667,33 @@ function restoreSession() {
         var s = JSON.parse(raw);
         if (!s || !s.trackUrl || !s.path) return false;
         if (Date.now() - (s.ts || 0) > 30 * 86400000) return false;
-        _pendingSession = { trackUrl: s.trackUrl, trackTime: s.trackTime || 0, trackName: s.trackName || '', speed: s.speed || 1.0 };
-        setTimeout(_quickRestoreUI, 10);
+        _pendingSession = { trackUrl: s.trackUrl, trackTime: s.trackTime || 0, trackName: s.trackName || '', speed: s.speed || 1.0, mode: s.mode || '' };
+        // 【v2.9.4·根因修复】先取局部引用再 fetchDirectory：SWR 瞬开路径下
+        // fetchDirectory 会同步命中 localStorage 目录缓存 → _applyPendingSession
+        // 在其内部同步执行并清空全局 _pendingSession。若实参写 _pendingSession，
+        // 求值时机在 fetchDirectory 返回之后 → 传进去的已是 null → 恢复失效
+        //（目录缓存 14 天有效，老用户每次重开必中，即"重开不恢复"反馈的根因）。
+        var _psRef = _pendingSession;
         fetchDirectory(s.path);
+        _quickRestoreUI(_psRef);
         return true;
     } catch(e) { return false; }
 }
 
-function _quickRestoreUI() {
-    if (!_pendingSession) return;
-    var ps = _pendingSession;
+function _quickRestoreUI(ps) {
+    // 【v2.9.4】改为参数传入：不再依赖全局 _pendingSession（会被 _applyPendingSession 消费）
+    if (!ps) return;
     _latestPlayRequestUrl = ps.trackUrl;
 
     setCompact(false);
+
+    // 【v2.9.4】恢复上次播放模式（列表/单曲/随机）；shuffleOrder 等队列接好后由
+    // _applyPendingSession 统一重建（此时 playList 可能还是空的）
+    if (ps.mode === 'list' || ps.mode === 'single' || ps.mode === 'shuffle') {
+        playMode = ps.mode;
+        updateCycleBtn();
+        _savePlayMode();
+    }
 
     var inner = document.getElementById('trackNameInner');
     if (inner) {
@@ -1755,28 +1770,31 @@ function _applyPendingSession() {
     var ps = _pendingSession;
 
     var idx = -1;
-    for (var i = 0; i < playList.length; i++) {
-        if (playList[i].url === ps.trackUrl) { idx = i; break; }
-    }
 
-    if (idx < 0) {
-        // 上次播放的队列可能来自其他目录/收藏夹：先用播放队列缓存兜底
-        try {
-            var raw = localStorage.getItem(_PLAYLIST_CACHE_KEY);
-            if (raw) {
-                var qd = JSON.parse(raw);
-                if (qd && qd.list && qd.list.length) {
-                    for (var q = 0; q < qd.list.length; q++) {
-                        if (qd.list[q].url === ps.trackUrl) {
-                            playList = qd.list.slice();
-                            _queueLabel = qd.label || '听力材料';
-                            idx = q;
-                            break;
-                        }
+    // 【v2.9.4】优先恢复上次的真实播放队列（含收藏夹队列及其顺序）：
+    // 旧版先在"当前目录列表"里找，找到就拿目录当队列 —— 上次若是收藏夹/其他
+    // 目录在播，重开后"下一首"的顺序就全变了。队列缓存存的就是退出时的队列。
+    try {
+        var raw = localStorage.getItem(_PLAYLIST_CACHE_KEY);
+        if (raw) {
+            var qd = JSON.parse(raw);
+            if (qd && qd.list && qd.list.length) {
+                for (var q = 0; q < qd.list.length; q++) {
+                    if (qd.list[q].url === ps.trackUrl) {
+                        playList = qd.list.slice();
+                        _queueLabel = qd.label || '听力材料';
+                        idx = q;
+                        break;
                     }
                 }
             }
-        } catch(e) {}
+        }
+    } catch(e) {}
+
+    if (idx < 0) {
+        for (var i = 0; i < playList.length; i++) {
+            if (playList[i].url === ps.trackUrl) { idx = i; break; }
+        }
     }
 
     if (idx < 0 && browseAudioList.length > 0) {
@@ -1792,6 +1810,9 @@ function _applyPendingSession() {
         currentTrackIndex = idx;
         renderListHighlight();
         updateFavHeart();
+        // 【v2.9.4】随机模式恢复：队列已接好，重建随机序
+        //（shuffleOrder 为空时 playNext 会取到 undefined → playTrack 崩）
+        if (playMode === 'shuffle' && playList.length && !shuffleOrder.length) genShuffle();
     }
 
     _pendingSession = null;
@@ -1841,6 +1862,16 @@ function init() {
         }
     }
 
+    _safeInit('playModeRestore', function() {
+        // v2.9.4：无会话存档时也恢复上次的循环/随机设置（有会话时由会话 mode 覆盖）
+        try {
+            var pm = localStorage.getItem(_PLAY_MODE_KEY);
+            if (pm === 'list' || pm === 'single' || pm === 'shuffle') {
+                playMode = pm;
+                updateCycleBtn();
+            }
+        } catch(e) {}
+    });
     _safeInit('restoreSession', function() {
         if (!restoreSession()) {
             fetchDirectory(currentPath);
@@ -2037,6 +2068,9 @@ function setupAudioEvents() {
         _updateSubCtrlUI();   // v2.9.1：字幕面板控制条同步
         saveProgress();
         flushStats();          // 【v2.7.0·P2-4.3】暂停立即落盘：上划杀 App 不丢最后几秒统计
+        // 【v2.9.4】隐藏态被暂停（来电/微信电话等系统打断，不走 MediaSession
+        // pause handler）也要保活，把音频会话续住，挂断后锁屏点播放才能救回
+        if (document.visibilityState === 'hidden') _startLockKeepAlive();
         // 【v2.7.0·P2-4.1】用户手动暂停：取消一切待执行的跟读自动跳回/续播
         //（计划内的跟读停顿 waiting 标志为 true，不受影响）
         if (!_subShadowWaiting && !_abShadowWaiting) _clearShadowTimers();
@@ -2050,6 +2084,7 @@ function setupAudioEvents() {
         _consecutiveErrors = 0;
         _audioRetryCount = 0;
         clearTimeout(_audioRetryTimer);
+        _stopLockKeepAlive();   // 【v2.9.4】主音频已真实出声，静音保活功成身退
 
         if (document.visibilityState === 'hidden') {
             dbg('event:playing', 'hidden-branch');
@@ -3131,7 +3166,11 @@ function pad2(n) { return n < 10 ? '0' + n : String(n); }
 function togglePlay() {
     if (!audio.src || audio.src === window.location.href) {
         if (playList.length === 0 && browseAudioList.length > 0) _adoptBrowseListAsQueue();
-        if (playList.length > 0) playTrack(0);
+        if (playList.length > 0) {
+            // 【v2.9.4】来电等系统打断可能清空 audio.src：点播放应回到当前曲目断点
+            // 而不是从头播列表第 0 首（旧版 playTrack(0) 会跳回第一首）
+            playTrack((currentTrackIndex >= 0 && playList[currentTrackIndex]) ? currentTrackIndex : 0);
+        }
         return;
     }
     if (audio.paused) { safePlay(); }
@@ -3166,85 +3205,218 @@ function _clearLockNudge() {
     if (track) { updateMediaSession(track); }
 }
 
+/* ===== 【v2.9.4】锁屏播放统一入口：四层重试阶梯 =====
+   iOS 锁屏状态下，系统随时可能收回页面的音频会话（暂停后约几十秒），此后从
+   锁屏/控制中心点"播放"，audio.play() 会进入"假播"死锁：Promise 永久挂起、
+   currentTime 不推进、锁屏时钟假跑。v2.9.1 的策略是"快速判定假播→提示点亮
+   屏幕"，用户必须解锁才能继续（本轮反馈的核心痛点）。
+   v2.9.4 改为积极抢救，每一层失败自动降级（全程约 6s 内出结论）：
+     阶段0  软 play() + 双采样验证（原逻辑，倍速自适应阈值）
+     阶段1  已离线缓存 → 换 Blob URL 绕过 SW/网络层（iOS 后台网络死锁根因）
+     阶段2  audio.load() 重挂当前 src 后再播（真机实测常无效，保留短超时兜底）
+     阶段3  全部失败 → 暂停 + 锁屏标题提示点亮屏幕（v2.9.1 原兜底）
+   另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活音频，把会话续住，
+   让绝大多数情况在阶段0 就直接成功。 */
+function _lockPlay() {
+    _wasPlayingBeforeHide = true;
+    var isHidden = (document.visibilityState === 'hidden');
+    dbg('lockplay:enter', 'hidden=' + isHidden + ' lastFailed=' + _lastLockPlayFailed);
+
+    if (!isHidden) {
+        // 前台场景（比如蓝牙耳机按钮触发），走最简单的正常播放即可
+        var fgPromise = audio.play();
+        if (fgPromise !== undefined) {
+            fgPromise.catch(function(e) { console.warn('play failed:', e && e.name); });
+        }
+        return;
+    }
+
+    // ---- 以下只处理"完全锁屏"场景 ----
+    _stopLockKeepAlive();        // v2.9.4：要恢复主音频了，先停静音保活
+    _lockVerifyPending = true;   // 防假播验证开始：期间 playing 事件不更新锁屏状态
+
+    // v2.9.4：上次锁屏播放已失败（会话疑似被收走）或"网络源 + 已离线缓存"组合，
+    // 直接从阶段1 开始 —— 后台网络死锁下软 play 必然假播，不再浪费一轮采样
+    var cachedOffline = (_currentTrackOrigUrl && _cacheStatus[_currentTrackOrigUrl] === 'cached');
+    _lockStepPlay((_lastLockPlayFailed || cachedOffline) ? 1 : 0);
+}
+
+function _lockPlaySuccess(from) {
+    dbg('lockplay:result', 'REAL-' + from);
+    _lockVerifyPending = false;
+    _lastLockPlayFailed = false;
+    _clearLockNudge();
+    try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
+    updateMediaPositionState();
+}
+
+// step：0 软播放；1 Blob 换轨（已离线缓存）；2 load 重挂当前 src；3 放弃
+function _lockStepPlay(step) {
+    if (step === 0) {
+        updateMediaPositionState(0);   // 暂停时被钉住的锁屏时钟归位防假跑
+        var playPromise = audio.play();
+        if (playPromise !== undefined) {
+            playPromise.catch(function(e) { dbg('lockplay:softPlayReject', e && e.name); });
+        }
+        _lockVerify(function(real) {
+            if (real) { _lockPlaySuccess('soft'); return; }
+            _lockStepPlay(1);
+        });
+        return;
+    }
+
+    if (step === 1) {
+        var origUrl = _currentTrackOrigUrl;
+        if (origUrl && _cacheStatus[origUrl] === 'cached') {
+            dbg('lockplay:branch', 'blobSwap');
+            _idbGet(origUrl, function(buffer) {
+                if (buffer && (buffer.size || buffer.byteLength) > 0) {
+                    var blob = new Blob([buffer], { type: _guessMime(origUrl) });
+                    _revokeCurrentObjectUrl();
+                    _currentObjectUrl = URL.createObjectURL(blob);
+                    _lockLoadAndPlay(_currentObjectUrl, audio.currentTime, 2500, function(ok) {
+                        if (ok) { _lockPlaySuccess('blob'); return; }
+                        _lockStepPlay(2);
+                    });
+                } else {
+                    _lockStepPlay(2);
+                }
+            });
+        } else {
+            _lockStepPlay(2);
+        }
+        return;
+    }
+
+    if (step === 2) {
+        var curSrc = audio.src;
+        if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3); return; }
+        dbg('lockplay:branch', 'loadRearm');
+        _lockLoadAndPlay(curSrc, audio.currentTime, 2500, function(ok) {
+            if (ok) { _lockPlaySuccess('reload'); return; }
+            _lockStepPlay(3);
+        });
+        return;
+    }
+
+    // ---- 阶段3：放弃，提示用户点亮屏幕（v2.9.1 原兜底行为）----
+    dbg('lockplay:result', 'FAKE-locked-giveup');
+    _lockVerifyPending = false;
+    _lastLockPlayFailed = true;
+    try { audio.pause(); } catch(e) {}
+    try { navigator.mediaSession.playbackState = 'paused'; } catch(e) {}
+    updateMediaPositionState(0);
+    _setLockNudge('\uD83D\uDD12 请点亮屏幕后继续播放');
+}
+
+// 双采样验证：500ms 后取 t1，再 400ms 取 t2；真实推进量超阈值才算真播放。
+// 阈值按当前倍速缩放：0.5x 慢速精听时 400ms 真实推进仅 ~0.2s，固定阈值会误杀
+function _lockVerify(cb) {
+    clearTimeout(_lockPlayWatchdogTimer);
+    var verifyDone = false;
+    _lockPlayWatchdogTimer = setTimeout(function() {
+        if (verifyDone) return;
+        var t1 = audio.currentTime;
+        dbg('lockplay:verify1', 't1=' + t1.toFixed(2));
+        // 内层句柄也存入 _lockPlayWatchdogTimer：用户点亮屏幕进前台时，
+        // playing 事件的 clearTimeout 能一并取消，不再误判
+        _lockPlayWatchdogTimer = setTimeout(function() {
+            if (verifyDone) return;
+            verifyDone = true;
+            var t2 = audio.currentTime;
+            var windowAdvanced = t2 - t1;
+            dbg('lockplay:verify2', 't2=' + t2.toFixed(2) + ' delta=' + windowAdvanced.toFixed(2));
+            var _rate = audio.playbackRate || 1;
+            var _minAdv = Math.min(0.25, 0.4 * _rate * 0.6);
+            cb(!audio.paused && windowAdvanced > _minAdv);
+        }, 400);
+    }, 500);
+}
+
+// 换源重启 + 播放 + 验证：canplay/loadedmetadata 就绪 → seek 回进度 → play → 采样
+function _lockLoadAndPlay(src, rTime, timeoutMs, cb) {
+    var done = false;
+    function finish(ok) {
+        if (done) return;
+        done = true;
+        audio.removeEventListener('canplay', onReady);
+        audio.removeEventListener('loadedmetadata', onReady);
+        audio.removeEventListener('error', onErr);
+        clearTimeout(timer);
+        if (!ok) { cb(false); return; }
+        var p = audio.play();
+        if (p !== undefined) p.catch(function(e) { dbg('lockplay:loadPlayReject', e && e.name); });
+        _lockVerify(cb);
+    }
+    var onReady = function() {
+        if (audio.readyState < 1) return;
+        try { audio.playbackRate = playbackRate; } catch(e) {}
+        if (rTime > 0.5 && (!audio.duration || isNaN(audio.duration) || rTime < audio.duration - 0.5)) {
+            try { audio.currentTime = rTime; } catch(e) {}
+        }
+        finish(true);
+    };
+    var onErr = function() { finish(false); };
+    var timer = setTimeout(function() { finish(false); }, timeoutMs);
+    audio.addEventListener('canplay', onReady);
+    audio.addEventListener('loadedmetadata', onReady);
+    audio.addEventListener('error', onErr);
+    try { audio.pause(); } catch(e) {}
+    try {
+        audio.src = (src.indexOf('blob:') === 0) ? src : _toNetworkUrl(src);
+        audio.load();
+    } catch(e) { finish(false); }
+}
+
+/* ===== 【v2.9.4】锁屏静音保活 =====
+   锁屏暂停的瞬间系统就开始倒计时收会话；用一段【非静音元素、纯静音内容】的
+   循环音频把页面的音频会话续住，锁屏再点播放即可直接恢复（配合上面的阶梯）。
+   - 只在页面隐藏时启动；恢复播放 / 回前台自动停；10 分钟未恢复自动放弃（防耗电）
+   - iOS 忽略 volume 属性，但音频内容本身是静音，不会出声
+   - 全程 try/catch 静默失败（如页面已被系统挂起），不影响任何主流程 */
+var _SILENT_WAV_DATAURI = 'data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+var _lockKeepAliveAudio = null;
+var _lockKeepAliveTimer = null;
+var _LOCK_KEEPALIVE_MS = 10 * 60 * 1000;
+
+function _startLockKeepAlive() {
+    if (document.visibilityState !== 'hidden') return;   // 前台暂停不需要保活
+    if (_lockKeepAliveAudio && !_lockKeepAliveAudio.paused) return;
+    try {
+        if (!_lockKeepAliveAudio) {
+            _lockKeepAliveAudio = document.createElement('audio');
+            _lockKeepAliveAudio.loop = true;
+            _lockKeepAliveAudio.preload = 'auto';
+            _lockKeepAliveAudio.src = _SILENT_WAV_DATAURI;
+            try { _lockKeepAliveAudio.volume = 0; } catch(e) {}
+        }
+        var p = _lockKeepAliveAudio.play();
+        if (p && p.catch) p.catch(function() { /* 页面被挂起等场景启动失败：静默放弃 */ });
+        clearTimeout(_lockKeepAliveTimer);
+        _lockKeepAliveTimer = setTimeout(_stopLockKeepAlive, _LOCK_KEEPALIVE_MS);
+        dbg('keepalive:start');
+    } catch(e) {}
+}
+
+function _stopLockKeepAlive() {
+    if (_lockKeepAliveTimer) { clearTimeout(_lockKeepAliveTimer); _lockKeepAliveTimer = null; }
+    if (_lockKeepAliveAudio && !_lockKeepAliveAudio.paused) {
+        try { _lockKeepAliveAudio.pause(); dbg('keepalive:stop'); } catch(e) {}
+    }
+}
+
 function setupMediaSession() {
     if (!('mediaSession' in navigator)) return;
     var ms = navigator.mediaSession;
     var handlers = [
-        ['play', function() {
-            _wasPlayingBeforeHide = true;
-            var isHidden = (document.visibilityState === 'hidden');
-            dbg('lockplay:enter', 'hidden=' + isHidden + ' lastFailed=' + _lastLockPlayFailed);
-
-            if (!isHidden) {
-                // 前台场景（比如蓝牙耳机按钮触发），走最简单的正常播放即可
-                var fgPromise = audio.play();
-                if (fgPromise !== undefined) {
-                    fgPromise.catch(function(e) { console.warn('play failed:', e && e.name); });
-                }
-                return;
-            }
-
-            // ---- 以下只处理"完全锁屏"场景 ----
-            _lockVerifyPending = true; // 防假播验证开始：期间 playing 事件不更新锁屏状态
-            // 两轮真机测试证实：在这个场景下 audio.load() 硬重启完全没有作用
-            // （等5秒 canplay/error 一个事件都不触发），所以不再浪费时间尝试硬重启，
-            // 只做快速判断 + 用锁屏标题提示用户，恢复交给已经验证有效的"解锁自动续播"逻辑
-            updateMediaPositionState(0);
-            var baseTime = audio.currentTime;
-            dbg('lockplay:branch', 'softPlay(hidden)');
-            var playPromise = audio.play();
-            if (playPromise !== undefined) {
-                playPromise.catch(function(e) {
-                    dbg('lockplay:softPlayReject', e && e.name);
-                });
-            }
-
-            clearTimeout(_lockPlayWatchdogTimer);
-            var verifyDone = false;
-
-            function verifyRealPlayback() {
-                if (verifyDone) return;
-                var t1 = audio.currentTime;
-                dbg('lockplay:verify1', 't1=' + t1.toFixed(2));
-                // 【v2.9.1】内层 400ms 定时器句柄也存入 _lockPlayWatchdogTimer：
-                // 用户在采样窗口内点亮屏幕进前台时，playing 事件的 clearTimeout 能一并取消，
-                // 不再出现"已确认真实播放却仍被 900ms 处的旧判决定点暂停"
-                _lockPlayWatchdogTimer = setTimeout(function() {
-                    if (verifyDone) return;
-                    verifyDone = true;
-                    var t2 = audio.currentTime;
-                    var windowAdvanced = t2 - t1;
-                    dbg('lockplay:verify2', 't2=' + t2.toFixed(2) + ' delta=' + windowAdvanced.toFixed(2));
-                    // 【v2.9.1】阈值按当前倍速缩放：0.5x/0.6x 慢速精听时 400ms 真实推进
-                    // 仅 0.20s/0.24s，旧版固定 0.25s 阈值会把真播放误判为假播强行暂停
-                    var _rate = audio.playbackRate || 1;
-                    var _minAdv = Math.min(0.25, 0.4 * _rate * 0.6);
-                    if (!audio.paused && windowAdvanced > _minAdv) {
-                        dbg('lockplay:result', 'REAL');
-                        _lockVerifyPending = false;
-                        _lastLockPlayFailed = false;
-                        _clearLockNudge();
-                        try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
-                        updateMediaPositionState();
-                    } else {
-                        dbg('lockplay:result', 'FAKE-locked-giveup');
-                        _lockVerifyPending = false;
-                        _lastLockPlayFailed = true;
-                        try { audio.pause(); } catch(e) {}
-                        try { navigator.mediaSession.playbackState = 'paused'; } catch(e) {}
-                        updateMediaPositionState(0);
-                        _setLockNudge('🔒 请点亮屏幕后继续播放');
-                    }
-                }, 400);
-            }
-
-            _lockPlayWatchdogTimer = setTimeout(verifyRealPlayback, 500);
-        }],
+        ['play', function() { _lockPlay(); }],   // v2.9.4：统一入口，四层重试阶梯（见 _lockPlay）
         ['pause', function() {
             clearTimeout(_lockPlayWatchdogTimer);
             _lockVerifyPending = false;
             audio.pause();
             _wasPlayingBeforeHide = false;
+            // 【v2.9.4】锁屏暂停瞬间用静音保活把音频会话续住（锁屏再点播放才不会假播）
+            if (document.visibilityState === 'hidden') _startLockKeepAlive();
         }],
         ['previoustrack', function() { playPrev(); }],
         ['nexttrack',     function() { playNext(); }],
@@ -3257,11 +3429,13 @@ function setupMediaSession() {
             seekRelative(+offset);
         }],
         ['seekto',        function(d) {
-            if (d && d.seekTime !== undefined && audio.duration) {
+            if (d && d.seekTime !== undefined && d.seekTime !== null && audio.duration) {
+                // 【v2.9.4】改走 _doSeek：同步锁屏 positionState（防回弹/卡死）、
+                // 清跟读定时器、对齐统计基准；保持原播放/暂停状态
                 var wasPlaying = !audio.paused;
-                try { audio.currentTime = d.seekTime; } catch(e) {}
+                var t = Math.max(0, Math.min(audio.duration - 0.5, d.seekTime));
+                _doSeek(t, wasPlaying ? true : undefined);
                 saveProgress();
-                if (wasPlaying) { safePlay(); }
             }
         }]
     ];
@@ -3288,7 +3462,8 @@ function updateMediaPositionState(rateOverride) {
 
 function playTrack(index) {
     if (index < 0 || index >= playList.length) return;
-    
+    var track = playList[index];
+    if (!track) return;   // v2.9.4：防御（shuffleOrder 残留等可能取到 undefined）
     clearTimeout(_autoNextTimer);
     clearTimeout(_lockPlayWatchdogTimer);
 
@@ -3347,6 +3522,17 @@ function playTrack(index) {
             };
             audio.addEventListener('loadedmetadata', mdHook);
             safePlay();
+            // 【v2.9.4】后台自动下一首的防假播兜底：1.5s 后采样若没真正推进，
+            // 进入 _lockPlay 阶梯（换 Blob/重挂）抢救 —— 否则锁屏状态下
+            // "播完自动进下一首"会静默失效（用户反馈场景之一）
+            var _bgT0 = audio.currentTime;
+            setTimeout(function() {
+                if (_latestPlayRequestUrl !== track.url) return;              // 期间又切歌
+                if (document.visibilityState !== 'hidden') return;            // 已回前台
+                if (!audio.paused && audio.currentTime - _bgT0 > 0.3) return; // 真实在播
+                dbg('bgNext:stuck', 'enter ladder');
+                _lockPlay();
+            }, 1500);
         } else {
             var _metaLoaded = false;
             var cpHandler = function() {
@@ -3454,10 +3640,15 @@ function seekRelative(sec) {
     saveProgress();
 }
 
+// 【v2.9.4】播放模式持久化：重开 App 恢复上次退出时的循环/随机设置
+var _PLAY_MODE_KEY = 'play_mode_v1';
+function _savePlayMode() { try { localStorage.setItem(_PLAY_MODE_KEY, playMode); } catch(e) {} }
+
 function cyclPlayMode() {
     if (playMode === 'list')   { playMode = 'single'; }
     else if (playMode === 'single') { playMode = 'shuffle'; if (!shuffleOrder.length) genShuffle(); }
     else                       { playMode = 'list'; }
+    _savePlayMode();   // v2.9.4：持久化
     updateCycleBtn();
     var labels = { list:'列表循环', single:'单曲循环', shuffle:'随机播放' };
     showToast(labels[playMode]);
@@ -3715,6 +3906,7 @@ document.addEventListener('visibilitychange', function() {
             wakeLockObj = null;
         }
     } else {
+        _stopLockKeepAlive();   // 【v2.9.4】回前台：保活结束（前台点播放无手势限制）
         if (isWakeLockEnabled) {
             _requestWakeLock(true);
             if (audio.paused && !('wakeLock' in navigator)) {
@@ -4584,11 +4776,12 @@ function renderList(items, isPlaylist) {
             appendPinnedItem(container, '🔀', sLabel, browseAudioList.length + ' 首', function() {
                 if (playMode !== 'shuffle') {
                     playMode = 'shuffle';
+                    _savePlayMode();   // v2.9.4：持久化
                     _adoptBrowseListAsQueue(); // 先接入队列再随机
                     genShuffle(); updateCycleBtn();
                     playTrack(shuffleOrder[0]); showToast('随机播放');
                 } else {
-                    playMode = 'list'; updateCycleBtn(); showToast('列表循环');
+                    playMode = 'list'; _savePlayMode(); updateCycleBtn(); showToast('列表循环');
                 }
                 filterList();
             });
@@ -4804,11 +4997,12 @@ function renderTracksInPlaylist(name, filterTerm) {
         appendPinnedItem(pinnedFrag, '🔀', sLabel, browseAudioList.length + ' 首', function() {
             if (playMode !== 'shuffle') {
                 playMode = 'shuffle';
+                _savePlayMode();   // v2.9.4：持久化
                 _adoptBrowseListAsQueue();
                 genShuffle(); updateCycleBtn();
                 playTrack(shuffleOrder[0]); showToast('随机播放');
             } else {
-                playMode = 'list'; updateCycleBtn(); showToast('列表循环');
+                playMode = 'list'; _savePlayMode(); updateCycleBtn(); showToast('列表循环');
             }
             renderTracksInPlaylist(name, filterTerm);
         });
