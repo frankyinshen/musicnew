@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.4</title>
+    <title>英语精听播放器 v2.9.5</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -220,13 +220,17 @@
         .audio-info { font-size: 10px; color: #b0b0b8; min-height: 13px; letter-spacing: 0.3px; }
 
         /* 走马灯效果 */
+        /* 【v2.9.5】常态 display:inline —— 块容器的 text-overflow:ellipsis 对 inline-block
+           子元素无效（长文件名只被硬切看不到 ...）；且几百行列表每个标题都常驻
+           will-change:transform，iOS Safari 会分配大量合成层。只在走马灯激活态
+           切 inline-block 并补 padding，省略号与滚动两种形态互不干扰 */
         .marquee-inner {
-            display: inline-block;
+            display: inline;
             white-space: nowrap;
-            padding-right: 20px;
-            will-change: transform;
         }
         .marquee-inner.marquee-active {
+            display: inline-block;
+            padding-right: 20px;
             animation: marquee-scroll 7.5s linear infinite alternate;
         }
         @keyframes marquee-scroll {
@@ -643,7 +647,7 @@
         .st-bar-meta-l { font-size: 12px; color: var(--ios-subtext); font-weight: 600; }
         .st-bar-meta-r { font-size: 12px; color: var(--ios-subtext); }
 
-        #stBarCanvas { display: block; width: 100%; touch-action: none; }
+        #stBarCanvas { display: block; width: 100%; touch-action: pan-y; }   /* v2.9.5：纵向滑动留给页面滚动，只在图表上轻点才选柱 */
 
         .st-week-totals {
             display: -webkit-flex; display: flex;
@@ -1319,7 +1323,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.4</div>
+        <div class="version-tag">Build v2.9.5</div>
     </div>
 </div>
 
@@ -1502,7 +1506,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.4'
+    VERSION:         'v2.9.5'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1580,6 +1584,11 @@ var _nameCollator     = (typeof Intl !== 'undefined' && Intl.Collator)
     ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' }) : null;
 
 var _latestPlayRequestUrl = null;
+/* 【v2.9.5】播放令牌（单调递增）：切歌 / 会话恢复 / 离线点播各为一次新播放请求。
+ * 异步链（_idbGet 回调、锁屏四层抢救、后台防假播兑底、倍速信息轮询）全部持有
+ * 请求令牌，令牌变了立即作废 —— 比“逐处比对 URL”更彻底：同一首连点两次、
+ * A→B→A 快速切回这类同 URL 场景也能正确拦截旧回调 */
+var _playSeq = 0;
 var _autoNextTimer = null;
 var _consecutiveErrors = 0;
 var _drawChartTimer = null;
@@ -1683,6 +1692,8 @@ function restoreSession() {
 function _quickRestoreUI(ps) {
     // 【v2.9.4】改为参数传入：不再依赖全局 _pendingSession（会被 _applyPendingSession 消费）
     if (!ps) return;
+    _playSeq++;   // 【v2.9.5】本次恢复也是一次播放请求：后续异步回调凭令牌作废
+    var seq = _playSeq;
     _latestPlayRequestUrl = ps.trackUrl;
 
     setCompact(false);
@@ -1706,6 +1717,9 @@ function _quickRestoreUI(ps) {
         playbackRate = ps.speed;
         audio.playbackRate = playbackRate;
         document.getElementById('speedLabel').textContent = fmtSpeed(playbackRate);
+        // 【v2.9.5】同步速度按钮高亮态：旧版只改了文字，按钮 active 样式丢失
+        var _spBtn = document.getElementById('speedBtn');
+        if (_spBtn) _spBtn.className = 'pill-btn' + (playbackRate !== 1.0 ? ' active' : '');
     }
 
     var targetTime = ps.trackTime > 2 ? ps.trackTime : (progressDB[ps.trackUrl] || 0);
@@ -1737,9 +1751,23 @@ function _quickRestoreUI(ps) {
             if (audio.readyState < 1) return;   // 元数据未就绪：等下一次事件
             audio.removeEventListener('canplay', cpHandler);
             audio.removeEventListener('loadedmetadata', cpHandler);
+            // 【v2.9.5】load() 后补设倍速：iOS 重挂 src 后 playbackRate 可能被重置回 1x
+            try { audio.playbackRate = playbackRate; } catch(e2) {}
             if (targetTime > 2 && !seekApplied) {
                 try { audio.currentTime = targetTime; } catch(e) {}
                 seekApplied = true;
+                // 【v2.9.5】iOS 首次开播前以暂停态设 currentTime 不保证触发 timeupdate：
+                // 主动同步进度条 / 时间显示 / 锁屏进度，断点不再“看不见”
+                try {
+                    if (audio.duration && !isNaN(audio.duration)) {
+                        var _rp = Math.max(0, Math.min(100, (audio.currentTime / audio.duration) * 100));
+                        document.getElementById('progressSlider').value = _rp;
+                        document.getElementById('sliderFill').style.width = _rp + '%';
+                    }
+                    document.getElementById('trackTime').textContent =
+                        fmtTime(audio.currentTime) + ' / ' + fmtTime(audio.duration);
+                    updateMediaPositionState();
+                } catch(e3) {}
             }
             updateAudioInfo();
         };
@@ -1750,6 +1778,8 @@ function _quickRestoreUI(ps) {
 
     // 同样，恢复时判断缓存，用 Blob 绕过网络层
     _idbGet(ps.trackUrl, function(buffer) {
+        if (seq !== _playSeq) return;   // 【v2.9.5】期间用户已手动点播其他曲目：
+        // 不再创建 Blob、不覆盖正在使用的 _currentObjectUrl（旧版还会泄漏两个 URL）
         if (buffer && (buffer.size || buffer.byteLength) > 0) {   // v2.8.0：兼容 Blob 缓存
             var blob = new Blob([buffer], { type: _guessMime(ps.trackUrl) });
             _currentObjectUrl = URL.createObjectURL(blob);
@@ -1768,6 +1798,13 @@ function _quickRestoreUI(ps) {
 function _applyPendingSession() {
     if (!_pendingSession) return;
     var ps = _pendingSession;
+
+    // 【v2.9.5】异步目录/收藏夹加载回来前，用户可能已手动点播了另一首：
+    // 旧版会把 currentTrackIndex 和高亮列表拉回旧会话，覆盖用户的新选择
+    if (_latestPlayRequestUrl && _latestPlayRequestUrl !== ps.trackUrl) {
+        _pendingSession = null;
+        return;
+    }
 
     var idx = -1;
 
@@ -2062,6 +2099,11 @@ function setupAudioEvents() {
     });
     audio.addEventListener('pause',  function() {
         dbg('event:pause');
+        // 【v2.9.5】任意来源的暂停都终止锁屏“假播验证”看门狗：锁屏点播放触发
+        // _lockVerify 的 500ms 内用户解锁并手动点了暂停时，旧版看门狗 900ms 后
+        // 仍误判假播，_lockStepPlay(1) 会把用户刚暂停的歌重新放出来
+        clearTimeout(_lockPlayWatchdogTimer);
+        _lockVerifyPending = false;
         _pausedWhileHidden = (document.visibilityState === 'hidden');
         document.getElementById('iconPlay').style.display  = 'block';
         document.getElementById('iconPause').style.display = 'none';
@@ -2387,7 +2429,8 @@ function _parseLRC(text) {
     var lines = String(text).split(/\r?\n/);
     var tagRe = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;   // v2.7.0：分钟放宽至 3 位，支持 >99 分钟长音频
     for (var i = 0; i < lines.length; i++) {
-        var line = lines[i];
+        var line = lines[i].trim();   // 【v2.9.5】行首缩进的 LRC 行（如 "  [00:01.00]hello"）
+        // 不再被“标签必须连续前置”检查整行丢弃
         var om = /^\s*\[offset:\s*([+-]?\d+)\s*\]/i.exec(line);
         if (om) { offsetMs = parseInt(om[1], 10); continue; }
         tagRe.lastIndex = 0;
@@ -2417,7 +2460,9 @@ function _parseLRC(text) {
     // offset：正值=整体提前（LRC 通行实现）
     if (offsetMs) {
         var off = offsetMs / 1000;
-        for (var j = 0; j < cues.length; j++) cues[j].start -= off;
+        // 【v2.9.5】减完偏移钳制 >= 0：大偏移会把前几句 start 拖成负数，
+        // 末句 end 逐层传染后 A-B / 进度条 / 句循环窗口全部错乱
+        for (var j = 0; j < cues.length; j++) cues[j].start = Math.max(0, cues[j].start - off);
     }
     // 【v2.8.0·双语】相同时间标签的多行（英/中各一行）合并为一个 cue：
     // 一个 cue 的 lines 含中英两行，字幕条与面板均"一行英文、一行中文"分行显示
@@ -2439,6 +2484,28 @@ function _parseLRC(text) {
     }
     if (cues[0].start > 0 && cues[0].start < 0.25) cues[0].start = 0;
     return { fmt: 'lrc', cues: _postProcessCues(cues) };
+}
+
+// 【v2.9.5】SRT/ASS 同时间戳双语合并（对齐 _parseLRC 的合并语义）：
+// 双语字幕的常见形态是英/中各一块、时间戳相同；旧版只按 start 排序，
+// 二分查找永远只命中后一块，前一块语言被整句吞掉。起止都在容差内才合并
+//（容差外的紧密相邻句，如逐词字幕，不误合）；文本完全相同则去重。
+function _mergeSameStartCues(cues) {
+    if (!cues || cues.length < 2) return cues;
+    var merged = [];
+    for (var i = 0; i < cues.length; i++) {
+        var c = cues[i];
+        var last = merged[merged.length - 1];
+        if (last && Math.abs(last.start - c.start) < 0.03 && Math.abs(last.end - c.end) < 0.5) {
+            if (last.text !== c.text) {
+                last.text += '\n' + c.text;
+                if (c.end > last.end) last.end = c.end;
+            }
+        } else {
+            merged.push(c);
+        }
+    }
+    return merged;
 }
 
 // ---- SRT 解析：序号行(可省) + 时间行 + 多行文本 ----
@@ -2469,6 +2536,7 @@ function _parseSRT(text) {
     }
     if (!cues.length) return null;
     cues.sort(function(a, b) { return a.start - b.start; });
+    cues = _mergeSameStartCues(cues);   // 【v2.9.5】同时间戳双语块合并，防前一块被二分查找吞掉
     return { fmt: 'srt', cues: _postProcessCues(cues) };
 }
 
@@ -2515,6 +2583,7 @@ function _parseASS(text) {
     }
     if (!cues.length) return null;
     cues.sort(function(a, b) { return a.start - b.start; });
+    cues = _mergeSameStartCues(cues);   // 【v2.9.5】同时间戳 Dialogue 双语行合并
     return { fmt: 'ass', cues: _postProcessCues(cues) };
 }
 
@@ -2804,7 +2873,12 @@ function _deleteSiblingSubtitles(audioUrl, cb) {
         var baseLo = aFn.replace(/\.[^.]+$/, '').toLowerCase();
         // 【v2.9.1】目录统一解码后比较：旧版拿原始编码串比，audioUrl 含编码字符时永远匹配不上
         var dir = dec(String(audioUrl).slice(0, String(audioUrl).lastIndexOf('/') + 1));
-        var LANGS = ',zh,cn,chs,cht,sc,tc,en,eng,us,uk,en-us,en-gb,zh-cn,zh-tw,zh-hk,zh-hans,zh-hant,chinese,english,double,dual,bi,bilingual,';
+        // 【v2.9.5】与 _matchSubUrlsForBase / _SUB_LANG_SUFFIXES 的匹配口径对齐：
+        // `.`/`_`/`-`/空格 分隔 + 双语/中英/zh-en 等后缀 —— track_zh.srt、track.双语.srt
+        // 这类已缓存字幕在删音频时不再漏删（旧版只认 `.` 分隔和窄 LANGS）
+        var LANGS = ',zh,cn,chs,cht,sc,tc,en,eng,us,uk,en-us,en-gb,zh-cn,zh-tw,zh-hk,zh-hans,zh-hant,'
+                  + 'zh-en,zhcn,zh_cn,zhen,zh_en,cn-en,en-cn,en-zh,enzh,en_zh,'
+                  + 'chinese,english,double,dual,bi,bilingual,双语,中英,英中,中英双语,';
         function isSibling(key) {
             key = String(key);
             if (dec(key.slice(0, key.lastIndexOf('/') + 1)) !== dir) return false;   // 仅同目录（解码后比较）
@@ -2813,8 +2887,13 @@ function _deleteSiblingSubtitles(audioUrl, cb) {
             if (SUBTITLE_EXTS.indexOf(ext) < 0) return false;                   // 必须是字幕扩展名
             var stem = fn.replace(/\.[^.]+$/, '').toLowerCase();
             if (stem === baseLo) return true;
-            var dot = stem.lastIndexOf('.');                                    // track.zh.srt → 主名 track + 语言 zh
-            if (dot > 0) return stem.slice(0, dot) === baseLo && LANGS.indexOf(',' + stem.slice(dot + 1) + ',') >= 0;
+            var seps = ['.', '_', '-', ' '];
+            for (var si = 0; si < seps.length; si++) {
+                var cut = baseLo + seps[si];
+                if (stem.indexOf(cut) !== 0) continue;
+                var suf = stem.slice(cut.length);
+                if (suf && LANGS.indexOf(',' + suf + ',') >= 0) return true;
+            }
             return false;
         }
         try {
@@ -2822,19 +2901,25 @@ function _deleteSiblingSubtitles(audioUrl, cb) {
             var tx = db.transaction(IDB_SUB_STORE, 'readonly');
             tx.objectStore(IDB_SUB_STORE).getAllKeys().onsuccess = function(e) { keys = e.target.result || []; };
             tx.oncomplete = function() {
-                var removed = 0;
+                var sibs = [];
                 for (var i = 0; i < keys.length; i++) {
-                    if (!isSibling(keys[i])) continue;
-                    removed++;
-                    try {
-                        db.transaction(IDB_SUB_STORE, 'readwrite').objectStore(IDB_SUB_STORE).delete(keys[i]);
-                        delete _idbSizeMap[keys[i]];
-                        delete _subTextCache[keys[i]];
-                        _notifySWCacheChange2(keys[i], true);   // v2.9.0：同步失效 SW 字幕缓存（旧版漏发）
-                    } catch(e2) {}
+                    if (isSibling(keys[i])) sibs.push(keys[i]);
                 }
-                if (removed > 0) _scheduleSizeMapSave();        // v2.7.0：防抖落盘
-                if (cb) cb(removed);   // 【v2.9.1】字幕删完再回调：列表重绘不再抢在字幕删除前执行
+                if (!sibs.length) { if (cb) cb(0); return; }
+                // 【v2.9.5】删除并入单个 readwrite 事务、oncomplete 后才回调：
+                // 旧版每键各开一个事务、同步 cb(removed) —— 列表重绘可能抢在删除
+                // 提交前执行，幽灵字幕条目复活；中途失败也会部分残留
+                var wtx = db.transaction(IDB_SUB_STORE, 'readwrite');
+                for (var w = 0; w < sibs.length; w++) {
+                    try { wtx.objectStore(IDB_SUB_STORE).delete(sibs[w]); } catch(e3) {}
+                    delete _idbSizeMap[sibs[w]];
+                    delete _subTextCache[sibs[w]];
+                    _notifySWCacheChange2(sibs[w], true);   // v2.9.0：同步失效 SW 字幕缓存
+                }
+                _scheduleSizeMapSave();                     // v2.7.0：防抖落盘
+                wtx.oncomplete = function() { if (cb) cb(sibs.length); };   // 【v2.9.1】删完再回调
+                wtx.onerror    = function() { if (cb) cb(0); };
+                wtx.onabort    = function() { if (cb) cb(0); };
             };
             tx.onerror = function() { if (cb) cb(0); };
         } catch(e) { if (cb) cb(0); }
@@ -2958,11 +3043,18 @@ function _subLoopTick() {
         _subLoopJumpTs = Date.now();             // 【v2.7.0】标记循环跳转，句切换不误清计数
         _shadowJumpTo(cue.start, true);          // 回句首（允许跟读停顿）
     } else {
-        _subLoopCount = 0;
         var nxt = _subActiveIdx + 1;
         if (nxt < _trackSub.cues.length) {
+            _subLoopCount = 0;
             _subLoopJumpTs = Date.now();
             _shadowJumpTo(_trackSub.cues[nxt].start, false);   // 跳下一句（不停顿）
+        } else {
+            // 【v2.9.5 修复】已是最后一句：遍数打满后封顶计数、不再归零。
+            // 旧版无条件 _subLoopCount = 0，随后到达的 timeupdate / ended 兑底
+            // 看到 0 + 1 < _subLoopMax 又成立，把曲目永远拉回最后一句开头
+            // —— 单句循环有限遍数（×2/×3/×5）在最后一句上死循环，
+            // 永远播不完、进不了下一首。封顶后后续 tick/ended 走正常结束流程
+            _subLoopCount = _subLoopMax;
         }
     }
 }
@@ -3038,8 +3130,10 @@ function _updateSubCtrlUI() {
 }
 function _openSubPanel() {
     if (_subBarState === 'none') {   // 无字幕：点击 = 手动重试（绕过目录索引结论，全量探测）
-        _loadSubtitleForTrack(_currentTrackOrigUrl || (_latestPlayRequestUrl || ''), '', true);
-        if (!_currentTrackOrigUrl) showToast('请先播放音频');
+        // 【v2.9.5】先判"还没播过"再发起探测：旧版顺序颠倒，空曲也要白跑一次
+        // 全量 404 盲探（_loadSubtitleForTrack），提示还被探测日志盖住
+        if (!_currentTrackOrigUrl) { showToast('请先播放音频'); return; }
+        _loadSubtitleForTrack(_currentTrackOrigUrl, '', true);
         return;
     }
     var el = document.getElementById('subSheet');
@@ -3237,8 +3331,11 @@ function _lockPlay() {
 
     // v2.9.4：上次锁屏播放已失败（会话疑似被收走）或"网络源 + 已离线缓存"组合，
     // 直接从阶段1 开始 —— 后台网络死锁下软 play 必然假播，不再浪费一轮采样
+    // 【v2.9.5】令牌贯穿全阶梯：抢救期间用户切歌（锁屏 nexttrack 等）会递增
+    // _playSeq，旧阶梯全部作废，不再把旧曲目换 Blob/重挂抢回来
+    var seq = _playSeq;
     var cachedOffline = (_currentTrackOrigUrl && _cacheStatus[_currentTrackOrigUrl] === 'cached');
-    _lockStepPlay((_lastLockPlayFailed || cachedOffline) ? 1 : 0);
+    _lockStepPlay((_lastLockPlayFailed || cachedOffline) ? 1 : 0, seq);
 }
 
 function _lockPlaySuccess(from) {
@@ -3250,8 +3347,19 @@ function _lockPlaySuccess(from) {
     updateMediaPositionState();
 }
 
+// 【v2.9.5】抢救后应回到的播放位置：元数据未就绪的假播（currentTime 恒为 0）
+// 直接换源/重挂会把断点丢掉 —— 用 progressDB 里保存的断点兜底
+function _lockResumeTime() {
+    var t = audio.currentTime;
+    if (!(t > 0.5) && _currentTrackOrigUrl) {
+        t = progressDB[_currentTrackOrigUrl] || 0;
+    }
+    return t;
+}
+
 // step：0 软播放；1 Blob 换轨（已离线缓存）；2 load 重挂当前 src；3 放弃
-function _lockStepPlay(step) {
+function _lockStepPlay(step, seq) {
+    if (seq !== _playSeq) { dbg('lockplay:abort', 'seqChanged'); return; }   // 【v2.9.5】切歌后旧阶梯作废
     if (step === 0) {
         updateMediaPositionState(0);   // 暂停时被钉住的锁屏时钟归位防假跑
         var playPromise = audio.play();
@@ -3259,9 +3367,10 @@ function _lockStepPlay(step) {
             playPromise.catch(function(e) { dbg('lockplay:softPlayReject', e && e.name); });
         }
         _lockVerify(function(real) {
+            if (seq !== _playSeq) return;
             if (real) { _lockPlaySuccess('soft'); return; }
-            _lockStepPlay(1);
-        });
+            _lockStepPlay(1, seq);
+        }, seq);
         return;
     }
 
@@ -3270,32 +3379,35 @@ function _lockStepPlay(step) {
         if (origUrl && _cacheStatus[origUrl] === 'cached') {
             dbg('lockplay:branch', 'blobSwap');
             _idbGet(origUrl, function(buffer) {
+                if (seq !== _playSeq) return;   // 【v2.9.5】期间已切歌：不再创建/覆盖 Blob URL
                 if (buffer && (buffer.size || buffer.byteLength) > 0) {
                     var blob = new Blob([buffer], { type: _guessMime(origUrl) });
                     _revokeCurrentObjectUrl();
                     _currentObjectUrl = URL.createObjectURL(blob);
-                    _lockLoadAndPlay(_currentObjectUrl, audio.currentTime, 2500, function(ok) {
+                    _lockLoadAndPlay(_currentObjectUrl, _lockResumeTime(), 2500, function(ok) {
+                        if (seq !== _playSeq) return;
                         if (ok) { _lockPlaySuccess('blob'); return; }
-                        _lockStepPlay(2);
-                    });
+                        _lockStepPlay(2, seq);
+                    }, seq);
                 } else {
-                    _lockStepPlay(2);
+                    _lockStepPlay(2, seq);
                 }
             });
         } else {
-            _lockStepPlay(2);
+            _lockStepPlay(2, seq);
         }
         return;
     }
 
     if (step === 2) {
         var curSrc = audio.src;
-        if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3); return; }
+        if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3, seq); return; }
         dbg('lockplay:branch', 'loadRearm');
-        _lockLoadAndPlay(curSrc, audio.currentTime, 2500, function(ok) {
+        _lockLoadAndPlay(curSrc, _lockResumeTime(), 2500, function(ok) {
+            if (seq !== _playSeq) return;
             if (ok) { _lockPlaySuccess('reload'); return; }
-            _lockStepPlay(3);
-        });
+            _lockStepPlay(3, seq);
+        }, seq);
         return;
     }
 
@@ -3311,11 +3423,13 @@ function _lockStepPlay(step) {
 
 // 双采样验证：500ms 后取 t1，再 400ms 取 t2；真实推进量超阈值才算真播放。
 // 阈值按当前倍速缩放：0.5x 慢速精听时 400ms 真实推进仅 ~0.2s，固定阈值会误杀
-function _lockVerify(cb) {
+// 【v2.9.5】seq 令牌：验证期间切歌立即作废，不再对切歌后的状态误判"假播"
+function _lockVerify(cb, seq) {
     clearTimeout(_lockPlayWatchdogTimer);
     var verifyDone = false;
     _lockPlayWatchdogTimer = setTimeout(function() {
         if (verifyDone) return;
+        if (seq !== undefined && seq !== _playSeq) return;   // 【v2.9.5】验证期间切歌：作废
         var t1 = audio.currentTime;
         dbg('lockplay:verify1', 't1=' + t1.toFixed(2));
         // 内层句柄也存入 _lockPlayWatchdogTimer：用户点亮屏幕进前台时，
@@ -3323,6 +3437,7 @@ function _lockVerify(cb) {
         _lockPlayWatchdogTimer = setTimeout(function() {
             if (verifyDone) return;
             verifyDone = true;
+            if (seq !== undefined && seq !== _playSeq) return;
             var t2 = audio.currentTime;
             var windowAdvanced = t2 - t1;
             dbg('lockplay:verify2', 't2=' + t2.toFixed(2) + ' delta=' + windowAdvanced.toFixed(2));
@@ -3334,7 +3449,9 @@ function _lockVerify(cb) {
 }
 
 // 换源重启 + 播放 + 验证：canplay/loadedmetadata 就绪 → seek 回进度 → play → 采样
-function _lockLoadAndPlay(src, rTime, timeoutMs, cb) {
+// 【v2.9.5】seq 令牌：期间切歌立即放弃旧曲目的换源重启（旧版会把用户刚切到的
+// 新曲目 src 直接覆盖回旧曲目）
+function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq) {
     var done = false;
     function finish(ok) {
         if (done) return;
@@ -3343,10 +3460,11 @@ function _lockLoadAndPlay(src, rTime, timeoutMs, cb) {
         audio.removeEventListener('loadedmetadata', onReady);
         audio.removeEventListener('error', onErr);
         clearTimeout(timer);
+        if (seq !== undefined && seq !== _playSeq) { dbg('lockplay:abort', 'loadPlay-seq'); return; }   // 【v2.9.5】切歌：放弃旧抢救
         if (!ok) { cb(false); return; }
         var p = audio.play();
         if (p !== undefined) p.catch(function(e) { dbg('lockplay:loadPlayReject', e && e.name); });
-        _lockVerify(cb);
+        _lockVerify(cb, seq);
     }
     var onReady = function() {
         if (audio.readyState < 1) return;
@@ -3460,15 +3578,34 @@ function updateMediaPositionState(rateOverride) {
     } catch(e) {}
 }
 
+// 【v2.9.5】切歌前先结算上一首：统计最后一截、断点落盘、显式暂停。
+// 旧版直接改 currentTrackIndex/_currentTrackOrigUrl 后再换 audio.src：浏览器对
+// "播放中换 src"会先补发 pause 事件，此时监听器读到的会话指针已指向新曲目 ——
+// 旧曲断点被写进新曲的 progressDB（旧断点丢失）、旧曲最后几秒统计串记到新曲名下。
+// 已自然播完（ended）的曲目不再落断点：ended 已删断点并归零会话进度，
+// 重存会把"播完"状态复活成"停在结尾"。
+function _settleCurrentTrack() {
+    if (!audio.src || audio.src === window.location.href) return;
+    if (audio.ended) {
+        if (!audio.paused) _commitStatsDelta();   // 只补最后一截统计（timeupdate 到不了的部分）
+        return;
+    }
+    if (!audio.paused) _commitStatsDelta();
+    saveProgress();
+    try { audio.pause(); } catch(e) {}   // 显式暂停：此刻会话指针仍是旧曲，pause 监听器的结算归属正确
+}
+
 function playTrack(index) {
     if (index < 0 || index >= playList.length) return;
     var track = playList[index];
     if (!track) return;   // v2.9.4：防御（shuffleOrder 残留等可能取到 undefined）
+    _settleCurrentTrack();   // 【v2.9.5】先结算上一首，再动任何会话指针
     clearTimeout(_autoNextTimer);
     clearTimeout(_lockPlayWatchdogTimer);
 
+    _playSeq++;   // 【v2.9.5】本次播放请求令牌：异步回调凭令牌作废
+    var seq = _playSeq;
     currentTrackIndex = index;
-    var track = playList[index];
     _savePlayListCache();
 
     _latestPlayRequestUrl = track.url;
@@ -3494,10 +3631,11 @@ function playTrack(index) {
 
     _currentTrackOrigUrl = track.url;
     _revokeCurrentObjectUrl(); // 清理上一首的内存占用
+    _clearBookmarkDots();      // 【v2.9.5】旧曲书签点立即清除（旧版要等新曲 loadedmetadata 才刷）
 
     // 内部执行播放的逻辑
     var doPlay = function(srcUrl) {
-        if (_latestPlayRequestUrl !== track.url) return; // 异步拦截
+        if (seq !== _playSeq || _latestPlayRequestUrl !== track.url) return; // 异步拦截（v2.9.5：令牌 + URL 双保险）
         audio.src = (srcUrl.indexOf('blob:') === 0) ? srcUrl : _toNetworkUrl(srcUrl);   // v2.7.0：特殊字符安全
         audio.playbackRate = playbackRate;
 
@@ -3516,27 +3654,38 @@ function playTrack(index) {
             // 后台切歌：先同步 play() 保住播放权限，断点在 loadedmetadata 后补设
             var mdHook = function() {
                 audio.removeEventListener('loadedmetadata', mdHook);
-                if (_latestPlayRequestUrl !== track.url) return;
+                if (seq !== _playSeq || _latestPlayRequestUrl !== track.url) return;
                 applySaved();
                 try { audio.playbackRate = playbackRate; } catch(e) {}
             };
             audio.addEventListener('loadedmetadata', mdHook);
             safePlay();
-            // 【v2.9.4】后台自动下一首的防假播兜底：1.5s 后采样若没真正推进，
-            // 进入 _lockPlay 阶梯（换 Blob/重挂）抢救 —— 否则锁屏状态下
-            // "播完自动进下一首"会静默失效（用户反馈场景之一）
-            var _bgT0 = audio.currentTime;
-            setTimeout(function() {
-                if (_latestPlayRequestUrl !== track.url) return;              // 期间又切歌
-                if (document.visibilityState !== 'hidden') return;            // 已回前台
-                if (!audio.paused && audio.currentTime - _bgT0 > 0.3) return; // 真实在播
-                dbg('bgNext:stuck', 'enter ladder');
-                _lockPlay();
+            // 【v2.9.4】后台自动下一首的防假播兜底：锁屏"播完自动进下一首"
+            // 假播时静默失效的场景，进 _lockPlay 阶梯（换 Blob/重挂）抢救。
+            // 【v2.9.5 重写】旧版两个误判源：
+            //   ① 拿换歌瞬间的 currentTime 当基准 —— 断点曲 mdHook seek 后
+            //     currentTime 从 0 跳到断点（>0.3）立即"真实在播"，假播测不出来；
+            //   ② 1.5s 单采样对弱网慢加载误杀 —— 元数据 >1.5s 才就绪会被拉进
+            //     阶梯，把正在进行的加载杀掉重来、断点（currentTime 还是 0）也丢。
+            // 现改为：元数据未就绪 → 宽限到 ~12s；就绪后双采样确认推进；
+            // 判死进 _lockPlay 阶梯（阶梯内部用 progressDB 兜底断点）。
+            var _bgLast = -1, _bgTicks = 0;
+            var _bgGuard = setInterval(function() {
+                if (seq !== _playSeq || document.visibilityState !== 'hidden') { clearInterval(_bgGuard); return; }
+                if (audio.paused) { clearInterval(_bgGuard); return; }          // 已停/被阶梯接管
+                _bgTicks++;
+                if (audio.readyState < 1) {
+                    if (_bgTicks >= 8) { clearInterval(_bgGuard); dbg('bgNext:stuck', 'noMeta'); _lockPlay(); }
+                    return;                                                      // 还在加载：不判死
+                }
+                if (_bgLast >= 0 && audio.currentTime - _bgLast > 0.25) { clearInterval(_bgGuard); return; }  // 真实在播
+                _bgLast = audio.currentTime;
+                if (_bgTicks >= 3) { clearInterval(_bgGuard); dbg('bgNext:stuck', 'frozen'); _lockPlay(); }
             }, 1500);
         } else {
             var _metaLoaded = false;
             var cpHandler = function() {
-                if (_latestPlayRequestUrl !== track.url) {
+                if (seq !== _playSeq || _latestPlayRequestUrl !== track.url) {
                     audio.removeEventListener('canplay', cpHandler);
                     audio.removeEventListener('loadedmetadata', cpHandler);
                     return;
@@ -3560,6 +3709,8 @@ function playTrack(index) {
     // 强制走 IDB -> Blob -> ObjectURL，绕过 iOS 后台网络死锁 Bug
     if (_cacheStatus[track.url] === 'cached') {
         _idbGet(track.url, function(buffer) {
+            if (seq !== _playSeq) return;   // 【v2.9.5】快速连点切歌时旧回调直接作废：
+            // 不再创建 Blob、不覆盖新曲目正在使用的 _currentObjectUrl（旧版还会泄漏两个 URL）
             if (buffer && (buffer.size || buffer.byteLength) > 0) {   // v2.8.0：兼容 Blob 缓存
                 var blob = new Blob([buffer], { type: _guessMime(track.url) });
                 _currentObjectUrl = URL.createObjectURL(blob);
@@ -3700,7 +3851,7 @@ function startAudioInfoLoad(url) {
         if (_idbSizeMap[url]) {
             _fileSizeCache[url] = _idbSizeMap[url];
             updateAudioInfo();
-        } else {
+        } else if (_currentTrackOrigUrl === url) {   // 【v2.9.5】切歌后旧曲的轮询不再覆盖新曲信息
             document.getElementById('audioInfo').textContent = ext;
         }
         return;
@@ -3750,7 +3901,9 @@ function startAudioInfoLoad(url) {
             }
             if (pollCount > 20) {
                 clearInterval(pollTimer);
-                if (!xhrDone) {
+                // 【v2.9.5】切歌后不再覆盖新曲目的码率/大小信息（旧版 6s 轮询跑满后
+                // 直接把 audioInfo 写成旧曲扩展名）
+                if (!xhrDone && _currentTrackOrigUrl === url) {
                     document.getElementById('audioInfo').textContent = ext;
                 }
             }
@@ -4010,11 +4163,17 @@ function _trackBookmarks() {
     var arr = bookmarksDB[key];
     return (arr && arr.length) ? arr : null;
 }
-function _renderBookmarkDots() {
+// 【v2.9.5】单独抽出：切歌瞬间先清掉旧曲的书签点（旧版等新曲 loadedmetadata 才刷）
+function _clearBookmarkDots() {
     var wrap = document.querySelector('.slider-wrapper');
     if (!wrap) return;
     var old = wrap.querySelectorAll('.bookmark-dot');
     for (var i = 0; i < old.length; i++) { if (old[i].parentNode) old[i].parentNode.removeChild(old[i]); }
+}
+function _renderBookmarkDots() {
+    _clearBookmarkDots();
+    var wrap = document.querySelector('.slider-wrapper');
+    if (!wrap) return;
     var arr = _trackBookmarks();
     if (!arr || !audio.duration || isNaN(audio.duration)) return;
     for (var j = 0; j < arr.length; j++) {
@@ -4081,21 +4240,29 @@ function closeBookmarkSheet() {
     document.getElementById('bmOverlay').classList.remove('open');
     document.getElementById('bmSheet').classList.remove('open');
 }
+// 【v2.9.5】长按统一绑定：触屏 + 鼠标一起支持（旧版四个长按入口都只听
+// touchstart/touchend，桌面浏览器长按无效）；click 捕获阶段拦截，短按仍走
+// HTML 里的 onclick（v2.9.1 的"只拦截长按"语义原样保留）
+function _bindLongPress(el, fn) {
+    if (!el) return;
+    var t = null, longPressed = false;
+    function _start() { longPressed = false; t = setTimeout(function() { t = null; longPressed = true; fn(); }, 500); }
+    function _cancel() { if (t) { clearTimeout(t); t = null; } }
+    el.addEventListener('touchstart', _start, { passive: true });
+    el.addEventListener('touchend',  _cancel);
+    el.addEventListener('touchmove', _cancel);
+    el.addEventListener('mousedown', function(e) { if (e.button === 0) _start(); });
+    el.addEventListener('mouseup',   _cancel);
+    el.addEventListener('mouseleave', _cancel);
+    el.addEventListener('click', function(e) {
+        if (longPressed) { e.stopPropagation(); e.preventDefault(); longPressed = false; }
+    }, true);
+}
+
 function _setupBookmarkButton() {
     var btn = document.getElementById('bmBtn');
     if (!btn) return;
-    var t = null, longPressed = false;
-    btn.addEventListener('touchstart', function() {
-        longPressed = false;
-        t = setTimeout(function() { t = null; longPressed = true; openBookmarkSheet(); }, 500);
-    }, { passive: true });
-    btn.addEventListener('touchend', function() { clearTimeout(t); t = null; });
-    btn.addEventListener('touchmove', function() { clearTimeout(t); t = null; });
-    btn.addEventListener('click', function(e) {
-        // v2.9.1：只拦截长按，短按交给 HTML 里的 onclick —— 旧版在此又调了一次
-        // addBookmarkAtCurrent()，同一次点击书签加两次，提示永远被“该秒已有书签”覆盖
-        if (longPressed) { e.stopPropagation(); e.preventDefault(); longPressed = false; }
-    }, true);
+    _bindLongPress(btn, openBookmarkSheet);
 }
 
 // ===== 精听步长：长按 15s 按钮在 3/5/10/15 间切换 =====
@@ -4112,16 +4279,7 @@ function _setupSeekStepButtons() {
     function attach(id) {
         var btn = document.getElementById(id);
         if (!btn) return;
-        var t = null, longPressed = false;
-        btn.addEventListener('touchstart', function() {
-            longPressed = false;
-            t = setTimeout(function() { t = null; longPressed = true; cycleStep(); }, 500);
-        }, { passive: true });
-        btn.addEventListener('touchend', function() { clearTimeout(t); t = null; });
-        btn.addEventListener('touchmove', function() { clearTimeout(t); t = null; });
-        btn.addEventListener('click', function(e) {
-            if (longPressed) { e.stopPropagation(); e.preventDefault(); longPressed = false; }
-        }, true);
+        _bindLongPress(btn, cycleStep);
     }
     attach('seekBackBtn');
     attach('seekFwdBtn');
@@ -4142,27 +4300,17 @@ function _updateSeekStepLabels() {
 function _setupABLongPress() {
     var btn = document.getElementById('abBtn');
     if (!btn) return;
-    var t = null, longPressed = false;
-    btn.addEventListener('touchstart', function() {
-        longPressed = false;
-        t = setTimeout(function() {
-            t = null; longPressed = true;
-            var opts = APP_CONFIG.SHADOW_PAUSES;
-            var idx = opts.indexOf(_shadowPauseSec);
-            idx = (idx + 1) % opts.length;
-            _shadowPauseSec = opts[idx];
-            try { localStorage.setItem('ab_shadow_v1', String(_shadowPauseSec)); } catch(e) {}
-            _updateABBtnUI();
-            showToast(_shadowPauseSec > 0
-                ? '跟读模式：循环到 B 点后停 ' + _shadowPauseSec + ' 秒'
-                : '已关闭跟读停顿，恢复普通 A-B 循环');
-        }, 500);
-    }, { passive: true });
-    btn.addEventListener('touchend', function() { clearTimeout(t); t = null; });
-    btn.addEventListener('touchmove', function() { clearTimeout(t); t = null; });
-    btn.addEventListener('click', function(e) {
-        if (longPressed) { e.stopPropagation(); e.preventDefault(); longPressed = false; }
-    }, true);
+    _bindLongPress(btn, function() {
+        var opts = APP_CONFIG.SHADOW_PAUSES;
+        var idx = opts.indexOf(_shadowPauseSec);
+        idx = (idx + 1) % opts.length;
+        _shadowPauseSec = opts[idx];
+        try { localStorage.setItem('ab_shadow_v1', String(_shadowPauseSec)); } catch(e) {}
+        _updateABBtnUI();
+        showToast(_shadowPauseSec > 0
+            ? '跟读模式：循环到 B 点后停 ' + _shadowPauseSec + ' 秒'
+            : '已关闭跟读停顿，恢复普通 A-B 循环');
+    });
 }
 
 var _sleepTimerEnd  = 0;
@@ -4245,34 +4393,8 @@ function _updateTimerBtnUI() {
 
 function setupTimerLongPress(el) {
     if (!el) return;
-    var _timerLongPressTimer = null;
-    var _isTimerLongPress    = false;
-
-    el.addEventListener('touchstart', function() {
-        _isTimerLongPress = false;
-        _timerLongPressTimer = setTimeout(function() {
-            _timerLongPressTimer = null;
-            _isTimerLongPress = true;
-            toggleStopAfterTrack();
-        }, 500);
-    }, { passive: true });
-
-    el.addEventListener('touchend', function() {
-        clearTimeout(_timerLongPressTimer);
-        _timerLongPressTimer = null;
-    });
-    el.addEventListener('touchmove', function() {
-        clearTimeout(_timerLongPressTimer);
-        _timerLongPressTimer = null;
-    });
-
-    el.addEventListener('click', function(e) {
-        if (_isTimerLongPress) {
-            e.stopPropagation();
-            e.preventDefault();
-            _isTimerLongPress = false;
-        }
-    }, true);
+    // 【v2.9.5】复用统一长按绑定（含鼠标支持）
+    _bindLongPress(el, toggleStopAfterTrack);
 }
 
 var _pendingFavTrack = null;   // v2.9.1：列表项 🤍 → 弹窗 → “新建收藏夹”时的目标曲目暂存
@@ -5092,7 +5214,9 @@ function handleDragStart(e, el) {
 function handleDragMove(e) {
     if (!dragSrcEl) return;
     e.preventDefault();
-    var touch  = e.type === 'touchmove' ? e.touches[0] : e;
+    // 【v2.9.5】touchmove 的 touches 可能为空（系统手势收尾只带 changedTouches）
+    var touch  = e.type === 'touchmove' ? (e.touches[0] || e.changedTouches[0] || null) : e;
+    if (!touch) return;
     var target = document.elementFromPoint(touch.clientX, touch.clientY);
     var overEl = null;
     while (target) {
@@ -5242,7 +5366,16 @@ function startStatsTicker() {
         if (audio.paused || _lastWallClock < 0) return;
         if (!isAudible()) return;
         var wall = _nowMs() - _lastWallClock;
-        if (wall > 3000) _commitStatsDelta(true);
+        if (wall > 3000) {
+            // 【v2.9.5】只有确认音频真实推进（currentTime 前进）才补记，且统一按
+            // 音频时间口径：弱网卡顿 / iOS 锁屏假播（paused=false 但 currentTime
+            // 冻结）不再被墙上时间计入"听力时长"；正常倍速播放两种口径也不再混用
+            if (audio.currentTime > _lastAudioTime) {
+                _commitStatsDelta();
+            } else {
+                _lastWallClock = _nowMs();   // 冻结：只重置墙钟基准，不累计空白等待
+            }
+        }
     }, 5000);
 }
 
@@ -5568,6 +5701,9 @@ function openSharePicker() {
     document.getElementById('spRangeStart').value = dates[0];
     document.getElementById('spRangeEnd').value   = dates[6];
     document.getElementById('spRangeArea').classList.remove('open');
+    // 【v2.9.5】重新打开时折叠上次展开的高级选项（周数/金币）
+    document.getElementById('spWeekExtra').classList.remove('open');
+    document.getElementById('spWeekArrow').textContent = '\u25b6';
     document.getElementById('sharePickerOverlay').classList.add('open');
     document.getElementById('sharePickerSheet').classList.add('open');
 }
@@ -5915,6 +6051,12 @@ function buildShareImage(dates, label, showBarChart, weekExtra) {
 
 function openBackupSheet() {
     flushStats();
+    // 【v2.9.5】重新打开时清掉上次中途取消留下的导入预览与待导入数据
+    var _pv = document.getElementById('bsImportPreview');
+    if (_pv) { _pv.innerHTML = ''; _pv.classList.remove('show'); }
+    window._pendingImportData = null;
+    var _fi = document.getElementById('bsFileInput');
+    if (_fi) _fi.value = '';
     var days  = Object.keys(statsDB).length;
     var total = getCumulativeTotal();
     var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60);
@@ -5967,6 +6109,10 @@ var _peSelectedFiles = {};
 
 function openPartialExport() {
     closeBackupSheet();
+    // 【v2.9.5】重新打开时复位上次的选择（旧版残留上次的文件清单与勾选）
+    _peSelectedFiles = {};
+    var _fl = document.getElementById('peFileListSection');
+    if (_fl) _fl.style.display = 'none';
     var today = new Date();
     var startDate = new Date(today);
     startDate.setDate(today.getDate() - 6);
@@ -6213,12 +6359,19 @@ function confirmImportData() {
             var sDone = Number(src.completed) || 0; if (sDone < 0) sDone = 0;
             // 【v2.7.0·P0-1.5】Key 格式校验：非法 Key 用 _statKey(url) 重新生成；
             // 无 url 又无安全 Key 的条目直接丢弃（防注入/污染）
+            // 【v2.9.5·安全】'__proto__'/'constructor'/'prototype'/'toString' 等
+            // Object.prototype 成员名全部能通过旧版字符正则，再经 statsDB[day][key]
+            // 原型链查找直接改写 Object.prototype（原型链污染）—— 一并拦截后重生成
             var key = k;
-            if (!/^[a-zA-Z0-9_]+$/.test(key)) {
+            var _badKey = !/^[a-zA-Z0-9_]+$/.test(key) ||
+                          Object.prototype.hasOwnProperty.call(Object.prototype, key);
+            if (_badKey) {
                 key = src.url ? _statKey(src.url) : null;
                 if (!key) { skipped++; return; }
             }
-            if (!statsDB[day][key]) {
+            // 【v2.9.5·安全】存在性判断用 hasOwnProperty：普通成员查找会命中原型链上的
+            // 继承属性（'toString' 等），误判"已存在"后走 else 分支把数据写进继承对象
+            if (!Object.prototype.hasOwnProperty.call(statsDB[day], key)) {
                 statsDB[day][key] = { name: src.name || '', url: src.url || '', sec: sSec, count: sCnt };
                 if (sDone > 0) statsDB[day][key].completed = sDone;   // 【v2.7.0】已听完遍数不再丢失
                 merged++;
@@ -6592,7 +6745,9 @@ function drawBarChart(values, dates) {
     var colSubtext  = dark ? '#8e8e93' : '#999';
     var colGrid     = dark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.08)';
     var colCircleTxt= dark ? '#000'    : '#fff';
-    var W   = canvas.parentNode.clientWidth - 32;
+    // 【v2.9.5】宽度钳制：弹层收起中（过渡动画期间 clientWidth 可能瞬间为 0/极小）
+    // 触发 15s 原地刷新重绘时，W/barW 会算成负数，ctx.arc 抛 IndexSizeError 整图崩掉
+    var W   = Math.max(120, canvas.parentNode.clientWidth - 32);
     var H   = 210;
     var dpr = window.devicePixelRatio || 1;
     canvas.width  = Math.round(W * dpr);
@@ -6697,21 +6852,38 @@ function drawBarChart(values, dates) {
         renderStats();
     }
 
+    // 【v2.9.5】轻点才选柱：旧版 touch-end 无条件选柱 + canvas touch-action:none，
+    // 在图表区上下滑翻页会被卡住/误触选中。配合 CSS touch-action:pan-y：
+    // 纵向滑动交给页面滚动，"位移小、时长短"才算轻点选中当天
+    var _tsX = 0, _tsY = 0, _tsT = 0;
+    function _chartTouchStart(e) {
+        var t = (e.touches && e.touches[0]) || null;
+        if (t) { _tsX = t.clientX; _tsY = t.clientY; _tsT = Date.now(); }
+    }
+    function _chartTouchEnd(e) {
+        var t = (e.changedTouches && e.changedTouches[0]) || null;
+        if (!t) return;
+        if (Math.abs(t.clientX - _tsX) + Math.abs(t.clientY - _tsY) > 12) return;   // 滑动翻页
+        if (Date.now() - _tsT > 600) return;                                          // 长按
+        e.preventDefault();
+        pickBar(t.clientX);
+    }
+
     if (useAC) {
         canvas.addEventListener('click', function(e) { pickBar(e.clientX); },
             { signal: _chartAC.signal });
-        canvas.addEventListener('touchend', function(e) {
-            e.preventDefault(); pickBar(e.changedTouches[0].clientX);
-        }, { signal: _chartAC.signal, passive: false });
+        canvas.addEventListener('touchstart', _chartTouchStart,
+            { signal: _chartAC.signal, passive: true });
+        canvas.addEventListener('touchend', _chartTouchEnd,
+            { signal: _chartAC.signal, passive: false });
     } else {
         var newC = canvas.cloneNode(false);
         var tmpCtx = newC.getContext('2d');
         tmpCtx.drawImage(canvas, 0, 0);
         canvas.parentNode.replaceChild(newC, canvas);
         newC.addEventListener('click', function(e) { pickBar(e.clientX); });
-        newC.addEventListener('touchend', function(e) {
-            e.preventDefault(); pickBar(e.changedTouches[0].clientX);
-        }, false);
+        newC.addEventListener('touchstart', _chartTouchStart, { passive: true });
+        newC.addEventListener('touchend', _chartTouchEnd, false);
     }
 }
 
@@ -6805,6 +6977,7 @@ function _iosLockScreenResume() {
     if (origUrl.indexOf('blob:') === 0 && !_currentTrackOrigUrl) return;
     
     _isResumingFromLock = true;
+    var seq = _playSeq;   // 【v2.9.5】恢复期间切歌：回调直接放弃，不覆盖新曲的 Blob URL
     
     var playPromise = audio.play();
     if (playPromise && playPromise.then) {
@@ -6818,6 +6991,7 @@ function _iosLockScreenResume() {
             };
             if (_currentTrackOrigUrl && _cacheStatus[_currentTrackOrigUrl] === 'cached') {
                 _idbGet(_currentTrackOrigUrl, function(buffer) {
+                    if (seq !== _playSeq) { _isResumingFromLock = false; return; }   // 【v2.9.5】已切歌：放弃
                     if (buffer && (buffer.size || buffer.byteLength) > 0) {
                         var blob = new Blob([buffer], { type: _guessMime(_currentTrackOrigUrl) });
                         _revokeCurrentObjectUrl();
@@ -7111,27 +7285,34 @@ function _openIDB(cb) {
 function _idbPut(url, buffer, cb) {
     _openIDB(function(db) {
         if (!db) { cb && cb(false); return; }
+        // 【v2.9.5】成功回调挪到事务 oncomplete：Safari 空间不足
+        //（QuotaExceededError）常在提交阶段才失败 —— 旧版在 req.onsuccess 就回
+        // cb(true)（假成功提示），onabort 又只打日志不回 cb(false)，批量下载
+        // 永远等不到 onDone → 进度条卡死、WakeLock 不释放
+        var _done = false;
+        function _cbOnce(ok) { if (_done) return; _done = true; cb && cb(ok); }
         try {
             var tx  = db.transaction(IDB_STORE, 'readwrite');
             var st  = tx.objectStore(IDB_STORE);
             var req = st.put(buffer, url);
-            req.onsuccess = function() {
-                _idbSizeMap[url] = buffer.byteLength || buffer.size || 0;   // v2.8.0：兼容 Blob 存储
-                _scheduleSizeMapSave();          // 【v2.7.0】防抖落盘
-                _notifySWAudioAdded(url);        // 【v2.7.0·P1-3.2】通知 SW：新缓存可拦截
-                cb && cb(true);
-            };
             req.onerror = function() {
                 console.error('IDB put error:', req.error);
-                cb && cb(false);
             };
-            tx.onabort = function() { console.error('IDB tx abort:', tx.error); };
+            tx.oncomplete = function() {
+                _idbSizeMap[url] = buffer.byteLength || buffer.size || 0;   // v2.8.0：兼容 Blob 存储
+                _scheduleSizeMapSave();          // 【v2.7.0】防抖落盘
+                _notifySWAudioAdded(url);        // 【v2.7.0·P1-3.2】通知 SW：新缓存可拦截（提交后才通知，SW 读得到）
+                _cbOnce(true);
+            };
+            tx.onabort = function() { console.error('IDB tx abort:', tx.error); _cbOnce(false); };
+            tx.onerror = function() { _cbOnce(false); };
         } catch(e) {
             console.error('IDB put exception:', e);
-            cb && cb(false);
+            _cbOnce(false);
         }
     });
 }
+
 
 function _idbGet(url, cb) {
     var cbCalled = false;
@@ -7226,16 +7407,25 @@ function _idbListAll(cb) {
 function _idbClear(cb) {
     _openIDB(function(db) {
         if (!db) { cb && cb(); return; }
-        var tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).clear();
-        tx.oncomplete = function() {
-            try { db.transaction(IDB_SUB_STORE, 'readwrite').objectStore(IDB_SUB_STORE).clear(); } catch(e) {}
-            _idbSizeMap = {};
-            try { localStorage.removeItem(_IDB_SIZE_KEY); } catch(e) {}
-            cb && cb();
-        };
+        // 【v2.9.5】音频 + 字幕并入同一事务、oncomplete 后才回调：旧版在音频
+        // 事务 oncomplete 里另开一个事务清字幕却不等其完成就同步 cb()，
+        // _renderCacheList 因时序竞态依然能读到刚删掉的字幕（幽灵条目复活）
+        var stores = [IDB_STORE];
+        if (db.objectStoreNames && db.objectStoreNames.contains(IDB_SUB_STORE)) stores.push(IDB_SUB_STORE);
+        try {
+            var tx = db.transaction(stores, 'readwrite');
+            for (var i = 0; i < stores.length; i++) tx.objectStore(stores[i]).clear();
+            tx.oncomplete = function() {
+                _idbSizeMap = {};
+                try { localStorage.removeItem(_IDB_SIZE_KEY); } catch(e) {}
+                cb && cb();
+            };
+            tx.onerror = function() { cb && cb(); };
+            tx.onabort = function() { cb && cb(); };
+        } catch(e) { cb && cb(); }
     });
 }
+
 
 var _cacheStatus = {};
 
@@ -7616,15 +7806,21 @@ function startBatchCache() {
     
     var conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
     var isMobileNetwork = false;
-    if (conn && conn.effectiveType) {
-        var et = conn.effectiveType;
-        if (et === 'slow-2g' || et === '2g' || et === '3g' || et === '4g') {
+    // [v2.9.5] effectiveType 是"等效网速等级"而非网络媒介：桌面/安卓 Chrome 连
+    // Wi-Fi 时几乎恒为 '4g'，旧版每次点离线缓存都误弹流量警告。
+    // 优先看 conn.type（'cellular' 才是蜂窝）；type 不可用时只有 slow-2g/2g/3g
+    //（真正的高延迟弱网）才提醒，'4g' 不再误判
+    if (conn) {
+        if (conn.type) {
+            isMobileNetwork = (conn.type === 'cellular');
+        } else if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g' || conn.effectiveType === '3g') {
             isMobileNetwork = true;
         }
     }
     
     if (isMobileNetwork) {
-        if (!confirm('⚠️ 当前使用移动网络 (' + conn.effectiveType + ')，缓存可能消耗较多流量，是否继续？')) {
+        var _netLabel = (conn && (conn.effectiveType || conn.type)) || '移动网络';
+        if (!confirm('⚠️ 当前使用移动网络 (' + _netLabel + ')，缓存可能消耗较多流量，是否继续？')) {
             return;
         }
     }
@@ -7838,6 +8034,9 @@ function _playFromCache(url, name) {
     // 【v2.9.1】不在当前播放队列 → 以单曲队列完整接管会话状态。
     // 旧版只换 audio.src：currentTrackIndex 还指着旧队列 → 统计把时长记到旧曲目名下、
     // 锁屏显示旧歌名、❤️ 收藏进旧曲、播完按旧队列跳下一首
+    _settleCurrentTrack();   // 【v2.9.5】先结算上一首（统计/断点归属正确），再接管队列
+    _playSeq++;              // 【v2.9.5】本次播放请求令牌
+    var seq = _playSeq;
     var track = { name: name || (String(url).split('/').pop() || '离线音频'), url: url, isAudio: true };
     playList = [track];
     currentTrackIndex = 0;
@@ -7855,9 +8054,10 @@ function _playFromCache(url, name) {
     _latestPlayRequestUrl = url;
     _currentTrackOrigUrl = url;
     _revokeCurrentObjectUrl();
+    _clearBookmarkDots();   // 【v2.9.5】旧曲书签点立即清除
 
     var doPlay = function(srcUrl) {
-        if (_latestPlayRequestUrl !== url) return;
+        if (seq !== _playSeq || _latestPlayRequestUrl !== url) return;   // 【v2.9.5】令牌 + URL 双保险
         _loadSubtitleForTrack(url, track.name);   // v2.6.0
         audio.src = (srcUrl.indexOf('blob:') === 0) ? srcUrl : _toNetworkUrl(srcUrl);   // v2.7.0：特殊字符安全
         audio.playbackRate = playbackRate;
@@ -7871,7 +8071,7 @@ function _playFromCache(url, name) {
         // 【v2.9.1】断点恢复须等元数据就绪（readyState>=1 才设 currentTime，Safari 才认）
         var _seekApplied = false;
         var cpHandler = function() {
-            if (_latestPlayRequestUrl !== url) {
+            if (seq !== _playSeq || _latestPlayRequestUrl !== url) {
                 audio.removeEventListener('canplay', cpHandler);
                 audio.removeEventListener('loadedmetadata', cpHandler);
                 return;
@@ -7900,6 +8100,7 @@ function _playFromCache(url, name) {
 
     // 离线空间点击的音频绝对在本地，直接生成 Blob URL
     _idbGet(url, function(buffer) {
+        if (seq !== _playSeq) return;   // 【v2.9.5】期间已切歌：不再创建/覆盖 Blob URL（防泄漏）
         if (buffer && (buffer.size || buffer.byteLength) > 0) {   // v2.8.0：兼容 Blob 缓存
             var blob = new Blob([buffer], { type: _guessMime(url) });
             _currentObjectUrl = URL.createObjectURL(blob);
