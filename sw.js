@@ -1,5 +1,5 @@
 /* 英语精听播放器 Service Worker v2.9.3 */
-var CACHE_NAME = 'player-shell-v2.9.3';
+var CACHE_NAME = 'player-shell-v2.9.4';
 var SHELL_URL  = '/';
 var IDB_NAME   = 'AudioOfflineCache';
 var IDB_STORE  = 'audios';
