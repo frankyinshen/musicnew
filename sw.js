@@ -1,5 +1,5 @@
-/* 英语精听播放器 Service Worker v2.9.3 */
-var CACHE_NAME = 'player-shell-v2.9.4';
+/* 英语精听播放器 Service Worker v2.9.5 */
+var CACHE_NAME = 'player-shell-v2.9.5';
 var SHELL_URL  = '/';
 var IDB_NAME   = 'AudioOfflineCache';
 var IDB_STORE  = 'audios';
@@ -28,12 +28,14 @@ var _swIDB = null; // 复用 IDB 连接，避免频繁 indexedDB.open
 // 浏览器与 CDN 原生直连 —— 消除 SW 异步 IDB 查询的 IPC 延迟与 iOS SW 流卡顿。
 var _cachedAudioKeySet = {};
 var _audioKeysReady = false;
+var _audioKeysInflight = null;   // 【v2.9.5】在途初始化 Promise：多个音频请求同时到达时合并，不重复 getAllKeys
 var _AUDIO_MEM_MAX = 15 * 1048576;   // 仅缓存 <=15MB 的音频进内存（防长音频撑爆 SW 进程）
 var _AUDIO_MEM_TTL = 60000;          // 60 秒无访问自动释放引用
 
 function _initAudioKeySet() {
     if (_audioKeysReady) return Promise.resolve();
-    return _openIDB().then(function(db) {
+    if (_audioKeysInflight) return _audioKeysInflight;
+    var p = _openIDB().then(function(db) {
         // 【v2.9.3 修复】打开失败（iOS 回收后重开失败/隐私模式等）不标记就绪：
         // 旧版置 true 会拿空集合把已缓存音频全部同步放行到网络，离线播放失灵。
         // 保持未就绪 → 下一个音频请求重试初始化（音频分支已有 not-ready 兑底路径）
@@ -56,6 +58,11 @@ function _initAudioKeySet() {
             } catch(e) { resolve(); }
         });
     });
+    // 【v2.9.5】成功/失败都清理在途句柄：失败时下个音频请求能重试，不被钉死
+    p.then(function() { _audioKeysInflight = null; },
+            function() { _audioKeysInflight = null; });
+    _audioKeysInflight = p;
+    return p;
 }
 
 self.addEventListener('install', function(e) {
@@ -396,8 +403,10 @@ self.addEventListener('fetch', function(e) {
                 var netUpdate = fetch(req, { cache: 'no-cache' }).then(function(resp) {
                     if (resp && resp.status === 200) {
                         var respClone = resp.clone();
-                        caches.open(CACHE_NAME).then(function(cache) {
-                            cache.put(SHELL_URL, respClone);
+                        // 【v2.9.5】链入 cache.put：旧版没有 return，e.waitUntil(netUpdate)
+                        // 在 fetch 返回后即结束，SW 可能提前挂起、缓存没落盘
+                        return caches.open(CACHE_NAME).then(function(cache) {
+                            return cache.put(SHELL_URL, respClone);
                         });
                     }
                     return resp;
@@ -420,8 +429,9 @@ self.addEventListener('fetch', function(e) {
     }
 
     if (req.url.startsWith(self.location.origin)) {
-        var urlPath = new URL(req.url).pathname;
-        if (urlPath.indexOf('/_api/') === 0 || urlPath === '/sw.js') return;
+        // 【v2.9.5】改名 staticPath：旧版在此重复声明外层的 urlPath，易混淆
+        var staticPath = new URL(req.url).pathname;
+        if (staticPath.indexOf('/_api/') === 0 || staticPath === '/sw.js') return;
 
         // 同源静态资源：缓存优先 + 在线时后台更新（SWR）
         e.respondWith(
@@ -447,9 +457,15 @@ self.addEventListener('fetch', function(e) {
                 return fetch(req).then(function(resp) {
                     if (resp && resp.status === 200) {
                         var clone2 = resp.clone();
-                        caches.open(CACHE_NAME).then(function(c) { c.put(req, clone2); });
+                        // 【v2.9.5】同源静态缓存写入包进 e.waitUntil：不再悬空；
+                        // fetch 在 Lie-Fi 下 reject 也不再炸掉 respondWith，转 504
+                        try {
+                            e.waitUntil(caches.open(CACHE_NAME).then(function(c) { return c.put(req, clone2); }));
+                        } catch(err2) {}
                     }
                     return resp;
+                }).catch(function() {
+                    return new Response('', { status: 504, statusText: 'Offline' });
                 });
             })
         );
