@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.7</title>
+    <title>英语精听播放器 v2.9.8</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -487,6 +487,12 @@
             font-size: 13px; font-weight: 600; color: var(--ios-text); cursor: pointer;
         }
         .sub-foot-btn.on { background: var(--ios-blue); color: #fff; }
+        /* v2.9.8：窄屏（≤400px，iPhone SE/mini）4 按钮同排不再折行 —— 收紧字号/内距/间距，
+           配合底部按钮文案精简（"🔁 单句循环：关"→"🔁 循环：关"）保证单行居中 */
+        @media (max-width: 400px) {
+            .sub-foot { gap: 6px; padding: 10px 10px calc(10px + var(--safe-bottom)) 10px; }
+            .sub-foot-btn { font-size: 12px; padding: 10px 4px; }
+        }
         /* v2.9.1：字幕面板内播放控制条（用户反馈：看字幕列表时也要能播放/暂停/快退快进） */
         .sub-ctrl {
             -webkit-flex-shrink: 0; flex-shrink: 0;
@@ -1323,7 +1329,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.7</div>
+        <div class="version-tag">Build v2.9.8</div>
     </div>
 </div>
 
@@ -1381,7 +1387,7 @@
         <div class="sub-ctrl-time" id="subCtrlTime">--:-- / --:--</div>
     </div>
     <div class="sub-foot">
-        <button class="sub-foot-btn" id="subLoopFootBtn" onclick="cycleSubLoop()">🔁 单句循环：关</button>
+        <button class="sub-foot-btn" id="subLoopFootBtn" onclick="cycleSubLoop()">🔁 循环：关</button>
         <button class="sub-foot-btn" id="subSwitchBtn" onclick="switchSubTrack(1)" style="display:none">🔀 字幕</button>
         <button class="sub-foot-btn" id="subRefreshBtn" onclick="refreshCurrentSubtitle()">🔄 刷新</button>
         <button class="sub-foot-btn" onclick="toggleSubBarUI()">隐藏字幕条</button>
@@ -1507,7 +1513,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.7'
+    VERSION:         'v2.9.8'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -3315,7 +3321,10 @@ function _renderSubLoopUI() {
     var label = _subLoopMax === 0 ? '关' : (_subLoopMax < 0 ? '无限' : ('×' + _subLoopMax));
     var fb = document.getElementById('subLoopFootBtn');
     if (fb) {
-        fb.textContent = '🔁 单句循环：' + label;
+        // v2.9.8：底部按钮文案精简（"单句循环"→"循环"，无限遍用 ∞）—— .sub-foot 四按钮
+        // 同排在 375px 机型上每颗仅约 78px，长文案必折行；面板顶部按钮仍有空间用全称
+        var flabel = _subLoopMax === 0 ? '关' : (_subLoopMax < 0 ? '∞' : ('×' + _subLoopMax));
+        fb.textContent = '🔁 循环：' + flabel;
         fb.className = 'sub-foot-btn' + (_subLoopMax !== 0 ? ' on' : '');
     }
     var hb = document.getElementById('subLoopHdrBtn');
@@ -3912,6 +3921,11 @@ function playTrack(index) {
             _bgRetryLastTs  = 0;            // 0 = 首个 paused tick 立即允许重试一次（覆盖瞬时焦点闪断）
             _bgGuardTimer = setInterval(function() {
                 if (seq !== _playSeq || document.visibilityState !== 'hidden') { clearInterval(_bgGuardTimer); _bgGuardTimer = null; return; }
+                // 【v2.9.8】当前曲目加载报错（404/解码失败/断网）：error 监听器已按退避节奏重试
+                //（1.5s/3s/4.5s）或 2s 后跳下一首 —— 此时守护看到的是"error 造成的 paused"与
+                // "readyState 归零"，继续插手会误判成"系统中断暂停"（强拉 _bgRetryPlay 打乱
+                // 退避节奏）或"noMeta 加载不动"（12s 后拉进 _lockPlay 阶梯换源重挂）→ 直接退出放行
+                if (audio.error) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; dbg('bgNext:stop', 'mediaError'); return; }
                 // 【v2.9.7 修复：导航播报时后台自动下一首失效】旧版只要看到 paused
                 // 就放弃守护 —— 后台播到曲尾自动切下一首时若恰逢导航播报/来电等
                 // 临时占用音频焦点，Chrome 对"被系统挂起的会话"不放行程序化 play()
@@ -3929,14 +3943,16 @@ function playTrack(index) {
                     if (!_wasPlayingBeforeHide || _lockVerifyPending || _lastLockPlayFailed) {
                         clearInterval(_bgGuardTimer); _bgGuardTimer = null; return;   // 用户已停 / 阶梯接管：放弃
                     }
-                    var _nowMs = Date.now();
-                    if (_nowMs - _bgRetryStartTs > _BG_RETRY_MAX_MS) {
+                    // 【v2.9.8】改名 _nowMs → _now：var 提升会让这个局部变量在整个 playTrack
+                    // 作用域内遮蔽全局时间函数 _nowMs()，日后在此函数内调它必踩坑
+                    var _now = Date.now();
+                    if (_now - _bgRetryStartTs > _BG_RETRY_MAX_MS) {
                         clearInterval(_bgGuardTimer); _bgGuardTimer = null;
                         dbg('bgNext:giveup', 'retryTimeout');
                         return;
                     }
-                    if (_nowMs - _bgRetryLastTs >= _BG_RETRY_EVERY_MS) {
-                        _bgRetryLastTs = _nowMs;
+                    if (_now - _bgRetryLastTs >= _BG_RETRY_EVERY_MS) {
+                        _bgRetryLastTs = _now;
                         dbg('bgNext:sysPausedRetry');
                         _bgRetryPlay();   // 系统中断期间静默重试，不出 toast
                     }
@@ -4332,9 +4348,16 @@ document.addEventListener('visibilitychange', function() {
         _stopLockKeepAlive();   // 【v2.9.4】回前台：保活结束（前台点播放无手势限制）
         // 【v2.9.7】后台自动下一首仍卡在"系统中断"上（导航播报/来电占用音频焦点，
         // 守护重试还在等焦点）：回前台后无手势限制，直接续播，不再让用户手动点播放
+        var _fgResumedByGuard = false;
         if (_bgGuardTimer && audio.paused && _wasPlayingBeforeHide && !_lockVerifyPending && !_lastLockPlayFailed) {
             dbg('bgNext:fgResume');
             safePlay();
+            // 【v2.9.8】play() 的 'play' 事件是异步派发的，此刻 _pausedWhileHidden 往往仍为 true
+            //（后台切歌卡在导航播报期间触发过 pause 事件）—— 不先清掉，下面的恢复块会立即
+            // 撞进"系统中断暂停"分支：刚续播成功又把 _wasPlayingBeforeHide 置 false、弹出
+            // "点击播放继续"的矛盾提示，600ms 死锁自检也随之失效。清标志 + 打标记双保险
+            _pausedWhileHidden = false;
+            _fgResumedByGuard = true;
         }
         if (isWakeLockEnabled) {
             _requestWakeLock(true);
@@ -4345,8 +4368,9 @@ document.addEventListener('visibilitychange', function() {
         if (_wasPlayingBeforeHide && audio.src) {
             if (audio.ended) {
                 playNext();
-            } else if (_pausedWhileHidden) {
+            } else if (_pausedWhileHidden && !_fgResumedByGuard) {
                 // 【修复A5】后台被电话/其他 App 中断造成的暂停，回前台不强行夺回焦点误续播
+                //（fgResume 刚主动续播过的不算 —— 那是守护重试自己恢复的，别再弹暂停提示）
                 _wasPlayingBeforeHide = false;
                 _pausedWhileHidden = false;
                 showToast('播放已暂停（可能被系统中断），点击播放继续');
@@ -7929,7 +7953,16 @@ function _batchDownload(urls, onAllDone, onProgress, batchId) {
     } catch(e) {}
 
     if (total === 0)     { onAllDone(0, 0, 0, false); return; }
-    if (realTotal === 0) { onAllDone(0, 0, total, false); return; }
+    if (realTotal === 0) {
+        // 【v2.9.8】极端竞态：启动前一刻整批恰好被并行任务全部缓存完 —— 旧版直接收工，
+        // 同名字幕校验一次都不会跑；与 _doStartBatchCache 的"全部已缓存"分支对齐，
+        // 在线且开了字幕时仍整批排队后台校验字幕
+        if (_subEnabled && navigator.onLine !== false) {
+            for (var qi = 0; qi < urls.length; qi++) _queueSubPrefetch(urls[qi]);
+        }
+        onAllDone(0, 0, total, false);
+        return;
+    }
 
     function finish(aborted) {
         if (_onAllDoneCalled) return;
@@ -8282,7 +8315,19 @@ function _doStartBatchCache(urls) {
     var batchId = _batchSeq;
     _downloadStartPath = currentPath;   // 仅展示用途
     var alreadyCached = urls.filter(function(u) { return _cacheStatus[u] === 'cached'; }).length;
-    if (alreadyCached === urls.length) { showToast('所选文件全部已缓存 ✅'); return; }
+    if (alreadyCached === urls.length) {
+        // 【v2.9.8】全部已缓存不再直接 return：服务器上更新了字幕时，重点一次「离线缓存
+        // 本页全集」就是最自然的同步入口 —— 在线且开了字幕则整批排进字幕校验队列
+        //（借 SW 的 SWR 后台比对：有变化落盘+热替换，无变化零落盘），旧版提前 return
+        // 根本走不到 _queueSubPrefetch
+        if (_subEnabled && navigator.onLine !== false) {
+            for (var si = 0; si < urls.length; si++) _queueSubPrefetch(urls[si]);
+            showToast('所选音频已缓存 ✅，后台检查字幕更新');
+        } else {
+            showToast('所选文件全部已缓存 ✅');
+        }
+        return;
+    }
     var toDownload = urls.length - alreadyCached;
     showToast('开始缓存 ' + toDownload + ' 首（3 路并行，大文件自动串行，切目录不中断）');
 
@@ -8616,6 +8661,10 @@ function deleteFolderCache(folder) {
 
 function clearAllCache() {
     if (!confirm('确定清空所有离线缓存？此操作不可恢复！')) return;
+    // 【v2.9.8】字幕后台校验队列一并清空：刚批量缓存完时队列里可能还排着几十个待检字幕，
+    // 不清的话 IDB 刚清完又被队列逐个跑一遍，把字幕字节重新写回 IDB（空间"清了又没清"）
+    _subPrefetchQueue = [];
+    if (_subPrefetchTimer) { clearTimeout(_subPrefetchTimer); _subPrefetchTimer = null; }
     _idbClear(function() {
         _cacheStatus = {};
         _subTextCache = {};    // 【v2.9.1】前端字幕内存缓存一并清空（旧版残留 → 重进 App 字幕"诈尸"）
