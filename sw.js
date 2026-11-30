@@ -1,5 +1,5 @@
-/* 英语精听播放器 Service Worker v2.9.5 */
-var CACHE_NAME = 'player-shell-v2.9.5';
+/* 英语精听播放器 Service Worker v2.9.7 */
+var CACHE_NAME = 'player-shell-v2.9.7';
 var SHELL_URL  = '/';
 var IDB_NAME   = 'AudioOfflineCache';
 var IDB_STORE  = 'audios';
@@ -283,6 +283,68 @@ function _guessSubMime(url) {
     return 'text/plain; charset=utf-8';
 }
 
+/* ====================== 【v2.9.6】字幕 SWR 后台更新 ====================== */
+
+/* 强制刷新（cache:'reload'/'no-store'）失败 / 响应非法时的回退：
+   有本地缓存 → 返回缓存内容（X-Sub-Cache: fallback 头供页面端识别"网络不可用"）；
+   否则原样返回（resp 非 null）或 504 离线响应。 */
+function _subRefreshFallback(forceRefresh, hasCached, cachedVal, resp) {
+    if (forceRefresh && hasCached) {
+        return new Response(cachedVal, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'X-Sub-Cache': 'fallback' }
+        });
+    }
+    return resp || new Response('', { status: 504, statusText: 'Offline' });
+}
+
+/* SWR 后台校验：拉最新 → 校验（200 / 非 text/html / 字节 <=512KB）→ 与本地缓存
+   逐字节比对 → 内容确实变化才 putSubtitleBuffer 落盘 + 向所有受控页面广播。
+   fetch(req, {cache:'no-cache'})：cache init 只作用于 HTTP 缓存层，不加任何
+   自定义请求头（不触发 CORS 预检），原请求的 mode/credentials 从 req 原样继承；
+   no-cache 失败（服务器只允许简单请求等极端情况）时降级为原样 fetch。 */
+function _swRevalidateSubtitle(req, url, cachedVal) {
+    return fetch(req, { cache: 'no-cache' })
+        .catch(function() { return fetch(req); })   // 优雅降级
+        .then(function(resp) {
+            if (!resp || resp.status !== 200) return;   // 离线/5xx：静默放弃（缓存继续有效）
+            var ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+            if (ct.indexOf('text/html') > -1) return;    // SPA 回退错误页：不比对不落盘
+            return resp.arrayBuffer().then(function(buf) {
+                if (!buf || buf.byteLength <= 0 || buf.byteLength > 524288) return;
+                if (_subCacheSame(cachedVal, buf)) return;   // 内容一致：不落盘不广播
+                return putSubtitleBuffer(url, buf)
+                    .then(function() { return _broadcastSubtitleUpdate(url, buf.byteLength); });
+            });
+        })
+        .catch(function() {});
+}
+
+/* 缓存与新拉取字节逐字节比对；cachedVal 是 v2.6.0 旧版字符串时一律视为需要
+   升级覆写（旧数据是 UTF-8 强解文本，直接换成原始字节存储，顺带修复二次编码问题）。 */
+function _subCacheSame(cachedVal, buf) {
+    if (typeof cachedVal === 'string') return false;
+    if (!cachedVal) return false;
+    var ab = null;
+    try { ab = (cachedVal instanceof ArrayBuffer) ? cachedVal : null; } catch (e) {}
+    if (!ab) return false;
+    if (ab.byteLength !== buf.byteLength) return false;
+    var a = new Uint8Array(ab), b = new Uint8Array(buf);
+    for (var i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+/* 字幕更新落盘后向所有受控页面广播（url 统一用 _swKey 解码形式，与页面端 _subKey 对齐） */
+function _broadcastSubtitleUpdate(url, size) {
+    return self.clients.matchAll().then(function(clients) {
+        for (var i = 0; i < clients.length; i++) {
+            try { clients[i].postMessage({ type: 'subtitle-updated', url: _swKey(url), size: size }); } catch (e) {}
+        }
+    }).catch(function() {});
+}
+
 // 网络兜底：只尝试一次 fetch，离线/失败直接回 504，不再二次请求
 function _netFetch(req) {
     return fetch(req).catch(function() {
@@ -304,38 +366,67 @@ self.addEventListener('fetch', function(e) {
     });
 
     if (isSubtitle) {
+        /* 【v2.9.6】字幕 SWR（缓存秒回 + 后台更新）：
+           · 正常请求命中 IDB / _swSubCache → 立即回 200（秒开 + 离线可用）；
+             在线时 e.waitUntil 后台拉最新（fetch(req, {cache:'no-cache'})：
+             不加自定义请求头、原请求的 CORS 属性从 req 原样继承，不会触发预检；
+             失败时优雅降级为原样 fetch），与新缓存逐字节比对，内容确实变化才
+             putSubtitleBuffer 落盘 + matchAll 广播 subtitle-updated
+           · req.cache === 'reload' / 'no-store'（手动刷新）→ 跳过本地缓存直接
+             走网络，成功后覆写缓存；失败时若有本地缓存则回退缓存（带
+             X-Sub-Cache: fallback 头，页面端据此提示"网络不可用"）
+           · 未命中 → 网络拉取（尽量绕过 HTTP/CDN 缓存），成功回写（播过即离线） */
+        var forceSubRefresh = (req.cache === 'reload' || req.cache === 'no-store');
         e.respondWith(
             getSubtitleText(url).then(function(cachedVal) {
-                // v2.7.0：命中可能是 ArrayBuffer（新数据）或 string（v2.6.0 老 UTF-8 数据），都直接下发；
-                // Content-Type 用 octet-stream —— 页面端 res.arrayBuffer() + _decodeSubBuffer() 统一探测编码
-                if (cachedVal !== null && cachedVal !== undefined && cachedVal !== '') {
+                var hasCached = (cachedVal !== null && cachedVal !== undefined && cachedVal !== '');
+                // 正常请求且命中：缓存秒回 + 后台 SWR 校验
+                if (!forceSubRefresh && hasCached) {
+                    if (navigator.onLine !== false) {
+                        try { e.waitUntil(_swRevalidateSubtitle(req, url, cachedVal)); } catch (err) {}
+                    }
                     return new Response(cachedVal, {
                         status: 200,
                         headers: { 'Content-Type': 'application/octet-stream' }
                     });
                 }
-                return fetch(req).then(function(resp) {
-                    if (resp && resp.status === 200) {
-                        var cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
-                        // 【v2.9.1】校验 Content-Type：SPA 回退会以 200 返回 text/html 错误页，
-                        // 旧版照存不误 → 幽灵字幕条目永久留在离线空间列表里
-                        var ct = (resp.headers.get('Content-Type') || '').toLowerCase();
-                        if ((cl === 0 || cl <= 524288) && ct.indexOf('text/html') < 0) {
-                            // 【v2.7.0·P0-1.1】取原始字节（arrayBuffer）而非文本读取
-                            // （文本读取强制 UTF-8 解码，GBK/UTF-16 字幕写进 IDB 即永久乱码）
-                            // 【v2.9.1】写入包进 e.waitUntil：SW 保活到落盘完成，不再被提前回收
-                            var _writeP = resp.clone().arrayBuffer().then(function(buf) {
-                                if (buf && buf.byteLength > 0 && buf.byteLength <= 524288) {
-                                    return putSubtitleBuffer(url, buf);   // 【v2.9.3】链入落盘 Promise，waitUntil 保活到事务完成
-                                }
-                            }).catch(function() {});
-                            try { e.waitUntil(_writeP); } catch (err2) {}
+                // 强制刷新 或 未命中：走网络
+                // v2.7.0：命中可能是 ArrayBuffer（新数据）或 string（v2.6.0 老 UTF-8 数据），都直接下发；
+                // Content-Type 用 octet-stream —— 页面端 res.arrayBuffer() + _decodeSubBuffer() 统一探测编码
+                return fetch(req, { cache: 'no-cache' })
+                    .catch(function() { return fetch(req); })   // 优雅降级：极老内核忽略 init 覆盖 / 瞬时失败
+                    .then(function(resp) {
+                        if (!resp || resp.status !== 200) {
+                            return _subRefreshFallback(forceSubRefresh, hasCached, cachedVal, resp);
                         }
-                    }
-                    return resp;
-                }).catch(function() {
-                    return new Response('', { status: 504, statusText: 'Offline' });
-                });
+                        // 【v2.9.1】校验 Content-Type：SPA 回退会以 200 返回 text/html 错误页，
+                        // 绝不落盘；强制刷新场景直接回退本地缓存
+                        var ct = (resp.headers.get('Content-Type') || '').toLowerCase();
+                        if (ct.indexOf('text/html') > -1) {
+                            return _subRefreshFallback(forceSubRefresh, hasCached, cachedVal, resp);
+                        }
+                        var cl = parseInt(resp.headers.get('Content-Length') || '0', 10);
+                        if (!(cl === 0 || cl <= 524288)) {   // 无 Content-Length(chunked) 或 <=512KB
+                            return _subRefreshFallback(forceSubRefresh, hasCached, cachedVal, resp);
+                        }
+                        // 【v2.7.0·P0-1.1】取原始字节（arrayBuffer）而非文本读取
+                        // （文本读取强制 UTF-8 解码，GBK/UTF-16 字幕写进 IDB 即永久乱码）
+                        // 【v2.9.1】写入包进 e.waitUntil：SW 保活到落盘完成，不再被提前回收
+                        // 【v2.9.6】强制刷新成功也走这条路覆写缓存（首次拉取同样覆写）
+                        var _writeP = resp.clone().arrayBuffer().then(function(buf) {
+                            if (buf && buf.byteLength > 0 && buf.byteLength <= 524288) {
+                                // 【v2.9.3】链入落盘 Promise，waitUntil 保活到事务完成
+                                // 【v2.9.6】落盘后广播（页面端清内存缓存 + 热更新当前曲目字幕）
+                                return putSubtitleBuffer(url, buf)
+                                    .then(function() { return _broadcastSubtitleUpdate(url, buf.byteLength); });
+                            }
+                        }).catch(function() {});
+                        try { e.waitUntil(_writeP); } catch (err2) {}
+                        return resp;
+                    })
+                    .catch(function() {
+                        return _subRefreshFallback(forceSubRefresh, hasCached, cachedVal, null);
+                    });
             })
         );
         return;
@@ -405,9 +496,13 @@ self.addEventListener('fetch', function(e) {
                         var respClone = resp.clone();
                         // 【v2.9.5】链入 cache.put：旧版没有 return，e.waitUntil(netUpdate)
                         // 在 fetch 返回后即结束，SW 可能提前挂起、缓存没落盘
+                        // 【v2.9.6 修复】cache.put() resolve 为 undefined —— 旧版把它的
+                        // 结果当 netUpdate 的结果回传，无缓存兜底分支拿到 undefined
+                        // 走进 `resp || 离线页`，联网且服务器 200 时也展示离线提示。
+                        // 现在落盘完成后把原 resp 透传回去
                         return caches.open(CACHE_NAME).then(function(cache) {
                             return cache.put(SHELL_URL, respClone);
-                        });
+                        }).then(function() { return resp; });
                     }
                     return resp;
                 }).catch(function() { return null; });
