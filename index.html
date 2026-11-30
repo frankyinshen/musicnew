@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.5</title>
+    <title>英语精听播放器 v2.9.7</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1323,7 +1323,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.5</div>
+        <div class="version-tag">Build v2.9.7</div>
     </div>
 </div>
 
@@ -1382,7 +1382,8 @@
     </div>
     <div class="sub-foot">
         <button class="sub-foot-btn" id="subLoopFootBtn" onclick="cycleSubLoop()">🔁 单句循环：关</button>
-        <button class="sub-foot-btn" id="subSwitchBtn" onclick="switchSubTrack(1)" style="display:none">🔄 切换字幕</button>
+        <button class="sub-foot-btn" id="subSwitchBtn" onclick="switchSubTrack(1)" style="display:none">🔀 字幕</button>
+        <button class="sub-foot-btn" id="subRefreshBtn" onclick="refreshCurrentSubtitle()">🔄 刷新</button>
         <button class="sub-foot-btn" onclick="toggleSubBarUI()">隐藏字幕条</button>
     </div>
 </div>
@@ -1506,7 +1507,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.5'
+    VERSION:         'v2.9.7'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1584,6 +1585,14 @@ var _nameCollator     = (typeof Intl !== 'undefined' && Intl.Collator)
     ? new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' }) : null;
 
 var _latestPlayRequestUrl = null;
+/* 【v2.9.6】<audio> 元素当前真正装载的曲目 URL（仅在 doPlay / doRestorePlay 赋值
+ * audio.src 时更新；_settleCurrentTrack 切歌结算期间保持旧值，锁屏换源重启等
+ * "同一曲目换 Blob/重挂"场景不覆盖）。用途：切歌时 playTrack 同步把
+ * _currentTrackOrigUrl 指向新曲 B，但浏览器对"播放中换 src"会异步补发 'pause'
+ * 事件 —— 彼时 <audio> 里装的还是旧曲 A 的进度。saveProgress / saveSession 以
+ * _activeAudioOrigUrl 为写入键，彻底隔离"会话指针已切新曲、audio 事件还拿着
+ * 旧曲进度"的跨曲污染窗口（旧版会把 A 的断点写进 progressDB[B]） */
+var _activeAudioOrigUrl = '';
 /* 【v2.9.5】播放令牌（单调递增）：切歌 / 会话恢复 / 离线点播各为一次新播放请求。
  * 异步链（_idbGet 回调、锁屏四层抢救、后台防假播兑底、倍速信息轮询）全部持有
  * 请求令牌，令牌变了立即作废 —— 比“逐处比对 URL”更彻底：同一首连点两次、
@@ -1593,6 +1602,15 @@ var _autoNextTimer = null;
 var _consecutiveErrors = 0;
 var _drawChartTimer = null;
 var _lockPlayWatchdogTimer = null; // 【新增】锁屏"假播放"看门狗
+var _bgGuardTimer = null;          // 【v2.9.6】后台自动下一首的防假播看门狗（切歌结算时统一清理）
+/* 【v2.9.7】后台自动下一首被"系统中断"（高德/百度导航播报、来电、其它 App 临时抢占
+ * 音频焦点）卡住后的节流重试参数。Chrome 对被系统挂起的媒体会话不放行程序化
+ * play()，且焦点归还后只自动恢复"挂起前正在出声"的元素 —— 自动切到的新曲目从未
+ * 开播，只能由页面自己择机重试，等播报间隙/通话结束焦点归还后第一时间恢复播放。 */
+var _bgRetryStartTs = 0;              // 本轮守护（含系统中断重试）的起始时间戳
+var _bgRetryLastTs  = 0;              // 上次重试 play() 的时间戳（0 = 首个 paused tick 立即允许重试一次）
+var _BG_RETRY_EVERY_MS = 6  * 1000;   // 重试间隔：导航单次播报约 2~15s，播报间隙内即可恢复
+var _BG_RETRY_MAX_MS   = 90 * 1000;   // 重试总时长上限：超过放弃（防与其它音乐 App 长期抢焦点）
 var _lockNudgeActive = false; // 标记当前 Now Playing 标题是否被替换成了"请解锁"提示
 
 var playlists   = {};
@@ -1656,6 +1674,11 @@ var _pendingSession = null;
 function saveSession() {
     if (currentTrackIndex < 0 || !playList[currentTrackIndex]) return;
     var track = playList[currentTrackIndex];
+    // 【v2.9.6】跨曲污染防护：会话指针已切到新曲 B，而 <audio> 里装的还是旧曲 A
+    //（_settleCurrentTrack 触发的 pause 事件异步派发进来时）—— 若照存会把
+    // B 的 URL 配上 A 的 trackTime，重开 App 恢复出错位的进度。此时直接跳过，
+    // 新曲自己的会话由它起播后的正常 saveProgress 链路建立
+    if (_activeAudioOrigUrl && _activeAudioOrigUrl !== track.url) return;
     try {
         localStorage.setItem(_SESSION_KEY, JSON.stringify({
             path:      currentPath,
@@ -1731,6 +1754,7 @@ function _quickRestoreUI(ps) {
         _loadSubtitleForTrack(ps.trackUrl, ps.trackName || '');   // v2.6.0
         // 【v2.7.0】特殊字符文件名：非 blob 源统一按段编码后再交给 <audio>，防 ? # 截断 404
         audio.src = (srcUrl.indexOf('blob:') === 0) ? srcUrl : _toNetworkUrl(srcUrl);
+        _activeAudioOrigUrl = ps.trackUrl;   // 【v2.9.6】audio.src 真正装载的曲目（saveProgress/saveSession 写入键）
         // 【v2.7.0·P1-2.1】HEAD 测比特率延后 300ms：冷启动先保障 /_api/list 与音频本体
         setTimeout(function() {
             if (_latestPlayRequestUrl === ps.trackUrl) {
@@ -2155,7 +2179,14 @@ function setupAudioEvents() {
         if (_subLoopMax !== 0 && _trackSub && _trackSub.cues.length && _subActiveIdx >= 0 && _subActiveIdx < _trackSub.cues.length &&
             (abA === null || abB === null) && !_subShadowWaiting) {
             var _endCue = _trackSub.cues[_subActiveIdx];
-            if (_subLoopMax < 0 || _subLoopCount + 1 < _subLoopMax) {
+            // 【v2.9.6】末句贴尾校验：只有末句 end 贴近 duration 时 ended 兜底才有意义
+            //（timeupdate 粒度可能错过句尾触发窗口）。末句之后还有片尾音乐/留白
+            //（如 cue.end=113s、duration=123s）时，用户拖到片尾后 seeked 已把
+            // _subLoopCount 清零、_subLoopTick 也放行到了曲尾 —— 旧版兜底不看
+            // cue.end 是否贴尾，看到计数为 0 就把播放拉回最后一句开头，永远播不完
+            var _nearTrackEnd = !audio.duration || isNaN(audio.duration) || !isFinite(audio.duration) ||
+                                (_endCue.end >= audio.duration - 0.5);
+            if (_nearTrackEnd && (_subLoopMax < 0 || _subLoopCount + 1 < _subLoopMax)) {
                 _subLoopCount++;
                 _subLoopJumpTs = Date.now();   // 【v2.7.0】标记循环跳转，seeked 不误清计数
                 _shadowJumpTo(_endCue.start, true);
@@ -2772,12 +2803,13 @@ function _applySubtitle(url, parsed) {
 }
 
 // v2.8.0：字幕面板"切换字幕"按钮（多候选时才显示）
+// 【v2.9.6】emoji 改为 🔀：与新增的"🔄 刷新"按钮区分
 function _updateSubSwitchUI() {
     var b = document.getElementById('subSwitchBtn');
     if (!b) return;
     if (_trackSubCandidates.length > 1 && _subBarState === 'ok') {
         b.style.display = '';
-        b.textContent = '🔄 字幕 ' + (_trackSubIdx + 1) + '/' + _trackSubCandidates.length;
+        b.textContent = '🔀 ' + (_trackSubIdx + 1) + '/' + _trackSubCandidates.length;
     } else {
         b.style.display = 'none';
     }
@@ -2859,6 +2891,184 @@ function _prefetchSubtitle(audioUrl) {
             .catch(function() { tryOne(i + 1); });
     };
     tryOne(0);
+}
+
+/* ==================================================================
+ * 【v2.9.6】已缓存字幕自动更新（配合 sw.js 的 SWR 后台校验）
+ * SW 在字幕请求命中缓存后：缓存秒回 → 后台拉最新 → 逐字节比对 →
+ * 内容确实变化才落盘并广播 subtitle-updated。页面端收到广播后：
+ *   · 清 _subTextCache 对应条目（编码/未编码 key 双口径匹配）
+ *   · msg.size 更新 _idbSizeMap 并防抖保存（空间管理口径一致）
+ *   · 正在播放的曲目用的就是该字幕 → 静默热重载（不中断播放、
+ *     不重置循环状态、保持当前句高亮与滚动），轻提示告知用户
+ * 注意：不通过给 URL 拼 ?t=时间戳 绕过缓存（会产出重复垃圾 key），
+ * 一律走 SW 的 SWR / cache:'reload' 强制刷新。
+ * ================================================================== */
+
+// SW 广播入口（由文件底部 SW 注册脚本区的 message 监听转发进来）
+function _handleSWMessage(msg) {
+    if (!msg || msg.type !== 'subtitle-updated' || !msg.url) return;
+    var k = _subKey(msg.url);
+    // 清内存缓存（兼容编码/未编码 key：SW 侧存的是解码 key，历史缓存可能两种形态）
+    var ck = Object.keys(_subTextCache);
+    for (var i = 0; i < ck.length; i++) {
+        if (ck[i] === msg.url || _subKey(ck[i]) === k) delete _subTextCache[ck[i]];
+    }
+    // 大小表同步（离线空间列表 / 删除联动用）
+    if (msg.size > 0) { _idbSizeMap[k] = msg.size; _scheduleSizeMapSave(); }
+    // 正在加载/播放的曲目正在用这份字幕 → 立即静默热重载
+    if (_trackSub && _subKey(_trackSub.url) === k) {
+        _reloadCurrentSubtitle(true);
+    }
+}
+
+// 字幕句集逐条比对（起止时间 + 文本）："已是最新 / 已更新"提示口径
+function _cuesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+        var ca = a[i], cb = b[i];
+        if (!ca || !cb) return false;
+        if (Math.abs((ca.start || 0) - (cb.start || 0)) > 0.001) return false;
+        if (Math.abs((ca.end   || 0) - (cb.end   || 0)) > 0.001) return false;
+        if ((ca.text || '') !== (cb.text || '')) return false;
+    }
+    return true;
+}
+
+// 热替换当前字幕：保持当前句高亮与自动居中滚动、句子未漂移时保留单句循环已播遍数
+function _hotSwapSubtitle(url, parsed) {
+    var prevIdx = _subActiveIdx, prevLoopCount = _subLoopCount;
+    _applySubtitle(url, parsed);   // 内部会重置 idx/循环计数并重绘面板，且按 currentTime 重定位 + 滚动
+    if (prevIdx >= 0 && _subActiveIdx === prevIdx) _subLoopCount = prevLoopCount;   // 句子未漂移：不重置循环状态
+}
+
+// 静默重拉当前字幕（SW 此刻已返回最新缓存）→ 解析 → 与当前逐句比对，变化才热替换
+function _reloadCurrentSubtitle(showTip) {
+    if (!_trackSub || !_trackSub.url) return;
+    var url = _trackSub.url;
+    fetch(_toNetworkUrl(url), { mode: 'cors', credentials: 'omit' })
+        .then(function(res) {
+            if (!res.ok) return Promise.reject(new Error('HTTP ' + res.status));
+            return res.arrayBuffer();
+        })
+        .then(function(buf) {
+            var parsed = _parseSubtitle(_decodeSubBuffer(buf));
+            if (!parsed || !parsed.cues.length) return Promise.reject(new Error('parse fail'));
+            _noteSubSize(url, buf.byteLength);
+            _subTextCache[url] = parsed;
+            if (!_trackSub || _subKey(_trackSub.url) !== _subKey(url)) return;   // 期间已切歌/切字幕：只更新缓存
+            if (!_subEnabled) return;   // 【v2.9.6】字幕总开关关闭：缓存已换新，重新开启时用新数据，不弹回字幕条
+            if (_cuesEqual(_trackSub.cues, parsed.cues)) return;   // 内容与当前一致（如首次拉取的广播回环）：无需热替换
+            _hotSwapSubtitle(url, parsed);
+            if (showTip) showToast('字幕已更新');
+        })
+        .catch(function() {});   // 热更新失败静默（当前字幕继续用）
+}
+
+/* 【v2.9.6】字幕面板手动"🔄 刷新"：
+   在线时带 cache:'reload' 强制从服务器拉最新（SW 强制刷新放行并覆写缓存）；
+   与当前内容逐句比对：相同提示"已是最新"，不同则热更新；离线或失败时
+   保留现有缓存字幕不清空。SW 网络不可用回退缓存时带 X-Sub-Cache 头，据此提示 */
+var _subRefreshBusy = false;
+function refreshCurrentSubtitle() {
+    if (_subRefreshBusy) return;
+    if (!_trackSub || !_trackSub.url) { showToast('当前曲目暂无字幕'); return; }
+    if (navigator.onLine === false)   { showToast('📶 当前离线，字幕为本地缓存'); return; }
+    _subRefreshBusy = true;
+    var url = _trackSub.url;
+    var k = _subKey(url);
+    var oldCues = _trackSub.cues;
+    var btn = document.getElementById('subRefreshBtn');
+    if (btn) btn.textContent = '⏳ 刷新中';
+    // 清当前曲目候选字幕的内存缓存（确保后续切换字幕不再吃到旧解析结果）
+    for (var i = 0; i < _trackSubCandidates.length; i++) delete _subTextCache[_trackSubCandidates[i]];
+    delete _subTextCache[url];
+    fetch(_toNetworkUrl(url), { mode: 'cors', credentials: 'omit', cache: 'reload' })
+        .then(function(res) {
+            if (!res.ok) return Promise.reject(new Error('HTTP ' + res.status));
+            if (res.headers && res.headers.get('X-Sub-Cache') === 'fallback') {
+                return Promise.reject(new Error('offline-fallback'));   // SW 网络不可用，返回的是本地缓存
+            }
+            return res.arrayBuffer();
+        })
+        .then(function(buf) {
+            if (buf.byteLength > 524288) return Promise.reject(new Error('too large'));
+            _noteSubSize(url, buf.byteLength);
+            var parsed = _parseSubtitle(_decodeSubBuffer(buf));
+            if (!parsed || !parsed.cues.length) return Promise.reject(new Error('parse fail'));
+            return parsed;
+        })
+        .then(function(parsed) {
+            _subRefreshBusy = false;
+            if (btn) btn.textContent = '🔄 刷新';
+            _subTextCache[url] = parsed;
+            if (!_trackSub || _subKey(_trackSub.url) !== k) { showToast('字幕已更新'); return; }   // 期间已切歌/切字幕
+            if (_cuesEqual(oldCues, parsed.cues)) {
+                showToast('字幕已是最新');   // 服务器内容与当前一致
+                return;
+            }
+            if (_cuesEqual(_trackSub.cues, parsed.cues)) return;   // 【v2.9.6】SW 落盘广播链已抢先热更：不重复替换/提示
+            _hotSwapSubtitle(url, parsed);
+            showToast('字幕已更新');
+        })
+        .catch(function(err) {
+            _subRefreshBusy = false;
+            if (btn) btn.textContent = '🔄 刷新';
+            if (err && err.message === 'offline-fallback') {
+                showToast('📶 网络不可用，已保留本地缓存字幕');
+            } else {
+                showToast('刷新失败，已保留现有字幕');   // 失败不清空：当前字幕继续可用
+            }
+        });
+}
+
+/* 【v2.9.6】批量缓存时对"已缓存跳过"的曲目逐个静默校验同名字幕（限流队列）：
+   借 SW 的 SWR 机制顺带把服务器上更新过的字幕同步到本地 —— 未变化零落盘，
+   有变化落盘 + 广播热更新。首个延迟 1.5s 让音频下载先起跑，之后 400ms 一个，
+   不占主下载进度计数；掉线整队放弃 */
+var _subPrefetchQueue = [];
+var _subPrefetchTimer = null;
+function _queueSubPrefetch(url) {
+    if (!url) return;
+    _subPrefetchQueue.push(url);
+    if (_subPrefetchTimer) return;
+    _subPrefetchTimer = setTimeout(_pumpSubPrefetch, 1500);
+}
+function _pumpSubPrefetch() {
+    _subPrefetchTimer = null;
+    if (!_subPrefetchQueue.length) return;
+    if (navigator.onLine === false) { _subPrefetchQueue = []; return; }   // 掉线：整队放弃
+    var u = _subPrefetchQueue.shift();
+    try { _prefetchSubtitle(u); } catch (e) {}
+    if (_subPrefetchQueue.length) _subPrefetchTimer = setTimeout(_pumpSubPrefetch, 400);
+}
+
+/* 【v2.9.6】目录后台刷新联动字幕（覆盖"目录里后补字幕 / 换更高优先级格式"）：
+   只对"正在播放的曲目属于刚刷新的目录"生效，不打扰其他播放状态；
+   用户手动切换过字幕（_trackSubIdx > 0）时不抢用户的显式选择 */
+function _syncSubAfterDirRefresh() {
+    try {
+        if (!_subEnabled) return;
+        var url = _currentTrackOrigUrl || _latestPlayRequestUrl;
+        if (!url) return;
+        var it = _findTrackItemByUrl(url);
+        if (!it || !it.dirIndexed) return;   // 正在播放的曲目不属于刚刷新的目录
+        var newCands = (it.subUrls && it.subUrls.length) ? it.subUrls : [];
+        // 情形1：此前无字幕，目录里后补了字幕 → 重新匹配加载
+        if (!_trackSub && (_subBarState === 'none' || _subBarState === 'loading')) {
+            if (newCands.length) {
+                _loadSubtitleForTrack(url, it.name || '');
+                showToast('发现新字幕');
+            }
+            return;
+        }
+        // 情形2：目录出现更高优先级的新字幕（默认首选变化）→ 静默重新匹配
+        if (_trackSub && newCands.length && newCands[0] &&
+            _subKey(newCands[0]) !== _subKey(_trackSub.url) && _trackSubIdx <= 0) {
+            _loadSubtitleForTrack(url, it.name || '');
+            showToast('已切换到更高优先级字幕');
+        }
+    } catch (e) {}
 }
 
 // ---- 删除音频缓存时顺带删同名字幕 ----
@@ -3536,8 +3746,10 @@ function setupMediaSession() {
             // 【v2.9.4】锁屏暂停瞬间用静音保活把音频会话续住（锁屏再点播放才不会假播）
             if (document.visibilityState === 'hidden') _startLockKeepAlive();
         }],
-        ['previoustrack', function() { playPrev(); }],
-        ['nexttrack',     function() { playNext(); }],
+        // 【v2.9.7】锁屏/通知栏点上一首/下一首同样是明确的播放意图：后台暂停态下
+        // 切歌后若被系统中断（导航播报等）占用焦点，_bgGuard 重试按"用户要播"处理
+        ['previoustrack', function() { if (document.visibilityState === 'hidden') _wasPlayingBeforeHide = true; playPrev(); }],
+        ['nexttrack',     function() { if (document.visibilityState === 'hidden') _wasPlayingBeforeHide = true; playNext(); }],
         ['seekbackward',  function(d) {
             var offset = (d && d.seekOffset !== undefined && d.seekOffset !== null) ? d.seekOffset : _seekStep;
             seekRelative(-offset);
@@ -3585,6 +3797,11 @@ function updateMediaPositionState(rateOverride) {
 // 已自然播完（ended）的曲目不再落断点：ended 已删断点并归零会话进度，
 // 重存会把"播完"状态复活成"停在结尾"。
 function _settleCurrentTrack() {
+    // 【v2.9.6】顺手停掉上一首的后台防假播看门狗：guard 的自杀条件是 seq 变化，
+    // 而 settle 先于 _playSeq++ 执行，老 guard 还会再跑最多 1.5s —— 期间新曲目
+    // 刚起播（currentTime=0 且未推进）可能被误判 frozen 拉进 _lockPlay，
+    // 把用户刚切到的歌换源重挂、断点重设
+    if (_bgGuardTimer) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; }
     if (!audio.src || audio.src === window.location.href) return;
     if (audio.ended) {
         if (!audio.paused) _commitStatsDelta();   // 只补最后一截统计（timeupdate 到不了的部分）
@@ -3592,7 +3809,21 @@ function _settleCurrentTrack() {
     }
     if (!audio.paused) _commitStatsDelta();
     saveProgress();
+    // 【v2.9.6】此处不更新 _activeAudioOrigUrl：pause() 触发的 'pause' 事件是异步
+    // 派发的，届时 <audio> 里装的仍是旧曲目、会话指针可能已切到新曲目 ——
+    // saveProgress/saveSession 依赖 _activeAudioOrigUrl（仍是旧曲）保证归属正确。
+    // 新值由下一次 doPlay 赋值 audio.src 时更新
     try { audio.pause(); } catch(e) {}   // 显式暂停：此刻会话指针仍是旧曲，pause 监听器的结算归属正确
+}
+
+/* 【v2.9.7】后台自动下一首的静默重试：系统中断（导航播报/来电等占用音频焦点）期间
+ * 用户在其它 App 里，toast 看不见还可能在回前台时闪现刷屏 —— 只打调试日志，
+ * 焦点归还后的某次重试自然恢复播放。 */
+function _bgRetryPlay() {
+    try {
+        var p = audio.play();
+        if (p && p.catch) p.catch(function(e) { dbg('bgNext:retryReject', e && e.name); });
+    } catch(e) {}
 }
 
 function playTrack(index) {
@@ -3637,6 +3868,7 @@ function playTrack(index) {
     var doPlay = function(srcUrl) {
         if (seq !== _playSeq || _latestPlayRequestUrl !== track.url) return; // 异步拦截（v2.9.5：令牌 + URL 双保险）
         audio.src = (srcUrl.indexOf('blob:') === 0) ? srcUrl : _toNetworkUrl(srcUrl);   // v2.7.0：特殊字符安全
+        _activeAudioOrigUrl = track.url;   // 【v2.9.6】audio.src 真正装载的曲目（saveProgress/saveSession 写入键）
         audio.playbackRate = playbackRate;
 
         // 【修复A2】断点恢复必须等元数据就绪后再设置；readyState=0 时 iOS 会忽略 currentTime
@@ -3669,18 +3901,56 @@ function playTrack(index) {
             //     阶梯，把正在进行的加载杀掉重来、断点（currentTime 还是 0）也丢。
             // 现改为：元数据未就绪 → 宽限到 ~12s；就绪后双采样确认推进；
             // 判死进 _lockPlay 阶梯（阶梯内部用 progressDB 兜底断点）。
-            var _bgLast = -1, _bgTicks = 0;
-            var _bgGuard = setInterval(function() {
-                if (seq !== _playSeq || document.visibilityState !== 'hidden') { clearInterval(_bgGuard); return; }
-                if (audio.paused) { clearInterval(_bgGuard); return; }          // 已停/被阶梯接管
+            // 【v2.9.6 修复】元数据就绪后的采样次数单独计数（_bgReadyTicks）：
+            // 旧版沿用 _bgTicks —— 弱网下前 3 次 tick 都在等元数据（提前 return），
+            // 第 4 次 tick 元数据刚就绪时 _bgTicks 已 >= 3，还没来得及做两次
+            // 采样对比就单点误判 frozen，把正在正常加载的播放拉进 _lockPlay。
+            // 句柄存全局 _bgGuardTimer，_settleCurrentTrack 切歌时顺手清掉。
+            var _bgLast = -1, _bgTicks = 0, _bgReadyTicks = 0;
+            clearInterval(_bgGuardTimer);
+            _bgRetryStartTs = Date.now();   // 【v2.9.7】本轮守护起点：系统中断重试的 90s 上限从这里计时
+            _bgRetryLastTs  = 0;            // 0 = 首个 paused tick 立即允许重试一次（覆盖瞬时焦点闪断）
+            _bgGuardTimer = setInterval(function() {
+                if (seq !== _playSeq || document.visibilityState !== 'hidden') { clearInterval(_bgGuardTimer); _bgGuardTimer = null; return; }
+                // 【v2.9.7 修复：导航播报时后台自动下一首失效】旧版只要看到 paused
+                // 就放弃守护 —— 后台播到曲尾自动切下一首时若恰逢导航播报/来电等
+                // 临时占用音频焦点，Chrome 对"被系统挂起的会话"不放行程序化 play()
+                //（新曲停在 0s 不出声）；焦点归还后 Chrome 也只自动恢复"挂起前正在
+                // 出声"的元素，新曲从未开播无人恢复，列表就此停摆、必须手动续播。
+                // 现区分三类暂停分别处理：
+                //   ① 用户暂停（通知栏/锁屏/线控经 MediaSession pause 动作，该处理
+                //      器已把 _wasPlayingBeforeHide 置 false）→ 尊重用户，放弃；
+                //   ② 锁屏抢救阶梯正在接管（_lockVerifyPending）或已判定假播死局
+                //      （_lastLockPlayFailed）→ 交给阶梯，不插手；
+                //   ③ 系统中断（导航播报/来电/其它 App 抢焦点）→ 节流静默重试
+                //      play()：播报间隙/通话结束焦点归还后 6s 内自动恢复下一首；
+                //      90s 仍无果放弃（防与用户此时打开的其它音乐 App 长期抢焦点）。
+                if (audio.paused) {
+                    if (!_wasPlayingBeforeHide || _lockVerifyPending || _lastLockPlayFailed) {
+                        clearInterval(_bgGuardTimer); _bgGuardTimer = null; return;   // 用户已停 / 阶梯接管：放弃
+                    }
+                    var _nowMs = Date.now();
+                    if (_nowMs - _bgRetryStartTs > _BG_RETRY_MAX_MS) {
+                        clearInterval(_bgGuardTimer); _bgGuardTimer = null;
+                        dbg('bgNext:giveup', 'retryTimeout');
+                        return;
+                    }
+                    if (_nowMs - _bgRetryLastTs >= _BG_RETRY_EVERY_MS) {
+                        _bgRetryLastTs = _nowMs;
+                        dbg('bgNext:sysPausedRetry');
+                        _bgRetryPlay();   // 系统中断期间静默重试，不出 toast
+                    }
+                    return;   // 保持守护：等播报间隙焦点归还
+                }
                 _bgTicks++;
                 if (audio.readyState < 1) {
-                    if (_bgTicks >= 8) { clearInterval(_bgGuard); dbg('bgNext:stuck', 'noMeta'); _lockPlay(); }
+                    if (_bgTicks >= 8) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; dbg('bgNext:stuck', 'noMeta'); _lockPlay(); }
                     return;                                                      // 还在加载：不判死
                 }
-                if (_bgLast >= 0 && audio.currentTime - _bgLast > 0.25) { clearInterval(_bgGuard); return; }  // 真实在播
+                _bgReadyTicks++;                                                  // 元数据就绪后的采样次数
+                if (_bgLast >= 0 && audio.currentTime - _bgLast > 0.25) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; return; }  // 真实在播
                 _bgLast = audio.currentTime;
-                if (_bgTicks >= 3) { clearInterval(_bgGuard); dbg('bgNext:stuck', 'frozen'); _lockPlay(); }
+                if (_bgReadyTicks >= 3) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; dbg('bgNext:stuck', 'frozen'); _lockPlay(); }
             }, 1500);
         } else {
             var _metaLoaded = false;
@@ -4060,6 +4330,12 @@ document.addEventListener('visibilitychange', function() {
         }
     } else {
         _stopLockKeepAlive();   // 【v2.9.4】回前台：保活结束（前台点播放无手势限制）
+        // 【v2.9.7】后台自动下一首仍卡在"系统中断"上（导航播报/来电占用音频焦点，
+        // 守护重试还在等焦点）：回前台后无手势限制，直接续播，不再让用户手动点播放
+        if (_bgGuardTimer && audio.paused && _wasPlayingBeforeHide && !_lockVerifyPending && !_lastLockPlayFailed) {
+            dbg('bgNext:fgResume');
+            safePlay();
+        }
         if (isWakeLockEnabled) {
             _requestWakeLock(true);
             if (audio.paused && !('wakeLock' in navigator)) {
@@ -4243,16 +4519,25 @@ function closeBookmarkSheet() {
 // 【v2.9.5】长按统一绑定：触屏 + 鼠标一起支持（旧版四个长按入口都只听
 // touchstart/touchend，桌面浏览器长按无效）；click 捕获阶段拦截，短按仍走
 // HTML 里的 onclick（v2.9.1 的"只拦截长按"语义原样保留）
+// 【v2.9.6 修复】移动端长按松手误触发短按：touchstart/touchend 未阻止默认行为，
+// iOS / Android 会在 touchend 后补发兼容鼠标事件链（mousedown → mouseup → click）。
+// 兼容 mousedown 会把 longPressed 清掉，click 捕获层便不再拦截 → 长按切步长
+// 松手多跳一次快退/快进、长按书签松手立刻建书签、长按🌙松手立刻取消"播完停"。
+// 现在用触摸时间戳屏蔽 800ms 内的兼容 mousedown（浏览器补发链在 touchend 后
+// 毫秒级到达，800ms 足够覆盖且不影响真实鼠标操作）。
 function _bindLongPress(el, fn) {
     if (!el) return;
-    var t = null, longPressed = false;
+    var t = null, longPressed = false, lastTouchTs = 0;
     function _start() { longPressed = false; t = setTimeout(function() { t = null; longPressed = true; fn(); }, 500); }
     function _cancel() { if (t) { clearTimeout(t); t = null; } }
-    el.addEventListener('touchstart', _start, { passive: true });
-    el.addEventListener('touchend',  _cancel);
-    el.addEventListener('touchmove', _cancel);
-    el.addEventListener('mousedown', function(e) { if (e.button === 0) _start(); });
-    el.addEventListener('mouseup',   _cancel);
+    el.addEventListener('touchstart', function() { lastTouchTs = Date.now(); _start(); }, { passive: true });
+    el.addEventListener('touchend',   function() { lastTouchTs = Date.now(); _cancel(); });
+    el.addEventListener('touchmove',  function() { lastTouchTs = Date.now(); _cancel(); });
+    el.addEventListener('mousedown',  function(e) {
+        if (e.button !== 0 || Date.now() - lastTouchTs < 800) return;   // 【v2.9.6】屏蔽触摸补发的兼容 mousedown
+        _start();
+    });
+    el.addEventListener('mouseup',    _cancel);
     el.addEventListener('mouseleave', _cancel);
     el.addEventListener('click', function(e) {
         if (longPressed) { e.stopPropagation(); e.preventDefault(); longPressed = false; }
@@ -4477,7 +4762,12 @@ function toggleQuickFav(track) {
 function savePlaylists() { try { localStorage.setItem('my_playlists_v3', JSON.stringify(playlists)); } catch(e) {} }
 
 function saveProgress() {
-    var progKey = _currentTrackOrigUrl || audio.src;
+    // 【v2.9.6】写入键用 _activeAudioOrigUrl（<audio> 里真正装载的曲目）：
+    // 切歌结算的 pause 事件是异步派发的，此时 _currentTrackOrigUrl 已指向新曲 B、
+    // <audio> 里装的还是旧曲 A 的进度 —— 旧版会把 A 的断点写进 progressDB[B]
+    //（跨曲污染）。_activeAudioOrigUrl 只在 doPlay 赋值 audio.src 时更新，
+    // 污染窗口期内它仍是旧曲 A，归属正确
+    var progKey = _activeAudioOrigUrl || _currentTrackOrigUrl || audio.src;
     if (progKey && progKey.indexOf('blob:') !== 0 && audio.currentTime > 0) {
         try { progressDB[progKey] = audio.currentTime; localStorage.setItem('audio_progress_v2', JSON.stringify(progressDB)); } catch(e) {}
         saveSession();
@@ -4580,6 +4870,10 @@ function _dirFetchAndRevalidate(prefix, seq, fromCache) {
                         var _siEl = document.getElementById('searchInput');
                         if ((_siEl && _siEl.value) || _onlyCachedFilter) filterList();
                         if (sc) { try { sc.scrollTop = keepTop; } catch(e) {} }
+                        // 【v2.9.6】目录内容变化联动字幕：正在播放的曲目属于该目录且
+                        // ① 此前无字幕（目录里后补了字幕）或 ② 出现更高优先级新字幕
+                        // 时自动重新匹配（详见 _syncSubAfterDirRefresh）
+                        setTimeout(_syncSubAfterDirRefresh, 0);
                     }
                 } else {
                     parseDirectoryJSON(data, prefix);
@@ -5720,6 +6014,9 @@ function toggleWeekExtra() {
 }
 function toggleRangePicker() {
     document.getElementById('spRangeArea').classList.toggle('open');
+    // 【v2.9.6】与 toggleWeekExtra 双向互斥：打开自定义区间时收起周数高级选项
+    document.getElementById('spWeekExtra').classList.remove('open');
+    document.getElementById('spWeekArrow').textContent = '▶';
 }
 
 var PROGRAMME_EPOCH = parseLocalDate(APP_CONFIG.PROGRAMME_EPOCH);
@@ -6363,7 +6660,11 @@ function confirmImportData() {
             // Object.prototype 成员名全部能通过旧版字符正则，再经 statsDB[day][key]
             // 原型链查找直接改写 Object.prototype（原型链污染）—— 一并拦截后重生成
             var key = k;
+            // 【v2.9.6】'prototype' 显式拦截：它不是 Object.prototype 的自有属性
+            //（是 Function.prototype 的），hasOwnProperty 检查拦不住 —— 虽不会
+            // 污染原型链，但与下方 progressDB 的校验口径保持完全一致
             var _badKey = !/^[a-zA-Z0-9_]+$/.test(key) ||
+                          key === '__proto__' || key === 'constructor' || key === 'prototype' ||
                           Object.prototype.hasOwnProperty.call(Object.prototype, key);
             if (_badKey) {
                 key = src.url ? _statKey(src.url) : null;
@@ -7648,8 +7949,10 @@ function _batchDownload(urls, onAllDone, onProgress, batchId) {
     function _pumpDeferredBig() {
         if (batchId !== _batchSeq) return;
         while (deferredBig.length > 0 && _cacheStatus[deferredBig[0]] === 'cached') {
-            deferredBig.shift();
+            var _dcUrl = deferredBig.shift();
             done++; skippedCached++;   // 等待期间被单独缓存了：直接计入跳过
+            // 【v2.9.6】这类"已缓存跳过"同样顺带校验同名字幕（限流队列，不影响进度计数）
+            if (navigator.onLine !== false) _queueSubPrefetch(_dcUrl);
         }
         if (deferredBig.length === 0) {
             if (done >= total) finish(false);
@@ -7690,6 +7993,10 @@ function _batchDownload(urls, onAllDone, onProgress, batchId) {
         var url = urls[cursor++];
         if (_cacheStatus[url] === 'cached') {
             done++; skippedCached++;   // 【v2.9.1】已缓存跳过不再冒充"成功"
+            // 【v2.9.6】音频本体已缓存而跳过的曲目：在线时低优先级排队校验同名字幕
+            //（借 SW 的 SWR 机制顺带同步服务器上更新过的字幕，限流队列派发，
+            // 不阻塞、不占主下载进度计数；离线时 SW 也不会发起后台请求）
+            if (navigator.onLine !== false) _queueSubPrefetch(url);
             if (done === total) finish(false);
             else setTimeout(next, 0);
             return;
@@ -8060,6 +8367,7 @@ function _playFromCache(url, name) {
         if (seq !== _playSeq || _latestPlayRequestUrl !== url) return;   // 【v2.9.5】令牌 + URL 双保险
         _loadSubtitleForTrack(url, track.name);   // v2.6.0
         audio.src = (srcUrl.indexOf('blob:') === 0) ? srcUrl : _toNetworkUrl(srcUrl);   // v2.7.0：特殊字符安全
+        _activeAudioOrigUrl = url;   // 【v2.9.6】audio.src 真正装载的曲目（saveProgress/saveSession 写入键）
         audio.playbackRate = playbackRate;
         var inner = document.getElementById('trackNameInner');
         if (inner) {
@@ -8420,6 +8728,11 @@ function escHtml(s) {
         if (_swUpdateNotified) return;                     // 防重复提示
         _swUpdateNotified = true;
         showToast('播放器已更新，重启应用后生效');
+    });
+    // 【v2.9.6】SW 字幕 SWR 广播：subtitle-updated → 清内存缓存、更新大小表、
+    // 当前曲目正在用该字幕时静默热重载（见 _handleSWMessage）
+    navigator.serviceWorker.addEventListener('message', function(ev) {
+        try { _handleSWMessage(ev.data || {}); } catch (e) {}
     });
 })();
 </script>
