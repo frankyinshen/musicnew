@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.11</title>
+    <title>英语精听播放器 v2.9.12</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1331,7 +1331,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.11</div>
+        <div class="version-tag">Build v2.9.12</div>
     </div>
 </div>
 
@@ -1515,7 +1515,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.11'
+    VERSION:         'v2.9.12'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -2164,6 +2164,11 @@ function setupSlider() {
     slider.addEventListener('touchend',    commitSeek, false);
     slider.addEventListener('mouseup',     commitSeek);
     slider.addEventListener('pointerup',   commitSeek);
+    // 【v2.9.12】touchend 也刷新 _lastTouchTs：onDragStart 只记 touchstart，拖动
+    // 超过 800ms 再松手时，兼容 mousedown 距 touchstart 已超阈值、800ms 过滤
+    // 失效（清复位定时器 + 多结算一次 seek 双双回归）—— 松手时刻才是浏览器补发
+    // 兼容鼠标事件序列的基准点
+    slider.addEventListener('touchend', function() { _lastTouchTs = Date.now(); }, false);
 
     // 【v2.9.10】全局兜底释放：手指/指针滑出滑杆本体再松开（mouseup 目标已不是
     // 滑杆）、或 iOS 系统手势/来电只派发 touchcancel/pointercancel 时，滑杆自身
@@ -2174,7 +2179,11 @@ function setupSlider() {
     // 防回弹保护期内 isDraggingSlider 仍为 true，但那不是拖动态 —— 期间点到别的
     // 按钮触发的 window mouseup，旧版会误当成滑杆松手又 seek 一次（saveProgress
     // 跟着空跑，用户侧偶发"点了下按钮进度条闪一下又弹回"）
-    function onGlobalRelease() {
+    function onGlobalRelease(e) {
+        // 【v2.9.12】touchend/touchcancel 同步刷新 _lastTouchTs：兜底松手多发生在
+        // 手指滑出滑杆本体 / iOS 系统手势打断，触摸时长常超 800ms —— 不刷新的话
+        // 松手后补发的兼容 mousedown 会穿透 800ms 过滤（原因同上）
+        if (e && (e.type === 'touchend' || e.type === 'touchcancel')) _lastTouchTs = Date.now();
         if (_sliderDown) commitSeek();
     }
     window.addEventListener('mouseup',      onGlobalRelease, true);
@@ -3669,7 +3678,8 @@ function _clearLockNudge() {
      阶段2  audio.load() 重挂当前 src 后再播（真机实测常无效，保留短超时兜底；
             同一 URL 刚试失败则跳过 —— 【v2.9.11】）
      阶段3  全部失败 → 暂停 + 锁屏标题提示点亮屏幕（v2.9.1 原兜底）
-   另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活音频，把会话续住，
+   另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活（v2.9.12 起为 Web Audio，
+   不进 MediaSession/不占 Now Playing）把会话续住，
    让绝大多数情况在阶段0 就直接成功。
    【v2.9.11】实测反馈专项：锁屏点暂停后再点继续要按好几次才播 —— 根因是已缓存
    曲目被直接跳进阶段1（异步 _idbGet + 换源 + load()，锁屏态极易停滞，且连按
@@ -3745,6 +3755,14 @@ function _lockStepPlay(step, seq, ladder) {
     if (seq !== _playSeq) { dbg('lockplay:abort', 'seqChanged'); return; }   // 【v2.9.5】切歌后旧阶梯作废
     if (step === 0) {
         updateMediaPositionState(0);   // 暂停时被钉住的锁屏时钟归位防假跑
+        // 【v2.9.12】step0Settled 一次性护栏：阶段0 的两条续路 —— play() 被拒的
+        // catch 与双采样判假的 verify 回调 —— 只放行先到的一条。旧版两路可先后
+        // 都走：verify 判假降级进阶段1/2 后，换源的 audio.pause()/load() 会把仍
+        // 挂起的阶段0 play() Promise 顶成 AbortError，迟到的 catch 在同一
+        // ladder/seq 下（不 stale）再次 _lockStepPlay(1) —— 双开阶段1 并发换源
+        // 互相覆盖、还顺手 clearTimeout 杀掉在跑阶梯的看门狗，阶梯卡死只能靠
+        // 用户再按（"锁屏要多按几次才播"的残留根因）
+        var step0Settled = false;
         var playPromise = audio.play();
         // 【v2.9.11】保活改在 play() 调用之后再停（旧版 _lockPlay 一进来就停）：
         // play() 调用的瞬间保活仍在播，音频会话零断档、无缝交接给主音频 ——
@@ -3754,6 +3772,14 @@ function _lockStepPlay(step, seq, ladder) {
         _stopLockKeepAlive();
         if (playPromise !== undefined) {
             playPromise.catch(function(e) {
+                if (step0Settled) {
+                    // 已交接给后续步骤（verify 先到降级）：此时收到的多是阶段1/2
+                    // 换源 pause()/load() 顶出来的 AbortError —— 忽略，不清看门狗、
+                    // 不再重入 _lockStepPlay(1)（旧版双开阶段1 并发换源自相残杀）
+                    dbg('lockplay:softPlayRejectIgnored', e && e.name);
+                    return;
+                }
+                step0Settled = true;
                 dbg('lockplay:softPlayReject', e && e.name);
                 if (ladder !== _lockLadderSeq || seq !== _playSeq) return;
                 // 【v2.9.9】play() 被明确拒绝（焦点被微信语音/导航占用、无手势权限）：
@@ -3764,6 +3790,8 @@ function _lockStepPlay(step, seq, ladder) {
             });
         }
         _lockVerify(function(real) {
+            if (step0Settled) return;   // 【v2.9.12】catch 已接管降级：迟到的验证结论作废
+            step0Settled = true;
             if (ladder !== _lockLadderSeq) return;
             if (seq !== _playSeq) return;
             if (real) { _lockPlaySuccess('soft'); return; }
@@ -3915,41 +3943,92 @@ function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq, ladder) {
     } catch(e) { finish(false); }
 }
 
-/* ===== 【v2.9.4】锁屏静音保活 =====
-   锁屏暂停的瞬间系统就开始倒计时收会话；用一段【非静音元素、纯静音内容】的
-   循环音频把页面的音频会话续住，锁屏再点播放即可直接恢复（配合上面的阶梯）。
+/* ===== 【v2.9.12】锁屏静音保活（Web Audio 版） =====
+   锁屏暂停的瞬间系统就开始倒计时收会话，需要一段静音的音频活动把会话续住，
+   锁屏再点播放才能直接恢复（配合上面的阶梯）。
+   v2.9.4~v2.9.11 用第二个 <audio loop> 元素循环播放静音 WAV 续会话 —— 真机实测
+   该元素会被 iOS 当作"正在播放的媒体"抢注 Now Playing：主音频已暂停、保活元素
+   还在播时，锁屏 ▶/⏸ 按钮状态与实际相反，"点继续"先被当成 pause 动作吞掉 ——
+   锁屏点暂停后再点继续要多按几次（v2.9.11 修掉跳级/连按活锁后仍残留，本轮的
+   最后一块拼图）。改为 Web Audio 实现：单例 AudioContext + 1 秒全零 AudioBuffer
+   循环源 → GainNode(0) → destination —— WebAudio 不进 MediaSession、不占
+   Now Playing，锁屏按钮状态只随主音频走。
+   - ctx/节点仅创建一次；BufferSource 只能 start() 一次，此后用 ctx.suspend()/
+     resume() 开关，不销毁重建
    - 只在页面隐藏时启动；恢复播放 / 回前台自动停；10 分钟未恢复自动放弃（防耗电）
-   - iOS 忽略 volume 属性，但音频内容本身是静音，不会出声
+   - AudioContext 需手势解锁：safePlay()（用户点播放的同步栈）里 _waKeepAliveWarm()
+     先建好并 resume；锁屏暂停时（hidden、无手势栈）直接续用；resume 被拒则静默
+     降级（等价于无保活，阶梯仍可救）
    - 全程 try/catch 静默失败（如页面已被系统挂起），不影响任何主流程 */
-var _SILENT_WAV_DATAURI = 'data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-var _lockKeepAliveAudio = null;
+var _waKeepAlive = null;          // 单例：{ ctx, src, gain, started, active }
 var _lockKeepAliveTimer = null;
 var _LOCK_KEEPALIVE_MS = 10 * 60 * 1000;
 
+function _waKeepAliveCreate() {
+    if (_waKeepAlive) return _waKeepAlive;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;   // 不支持 Web Audio：静默降级（不再建第二个 <audio> 元素）
+    try {
+        var ctx = new AC();
+        var rate = ctx.sampleRate || 44100;
+        var buf = ctx.createBuffer(1, rate, rate);   // 1 秒全零静音缓冲（createBuffer 初始即全零）
+        var src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        var gain = ctx.createGain();
+        gain.gain.value = 0;   // 零增益：图在跑、永不出声
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        _waKeepAlive = { ctx: ctx, src: src, gain: gain, started: false, active: false };
+    } catch (e) { _waKeepAlive = null; }
+    return _waKeepAlive;
+}
+
+// 【v2.9.12】手势内预热：用户点播放的同步栈里建好并 resume AudioContext，
+// 锁屏暂停时（hidden、无手势栈）resume 才不被 iOS 的手势权限卡死
+function _waKeepAliveWarm() {
+    var ka = _waKeepAliveCreate();
+    if (!ka) return;
+    try {
+        if (ka.ctx.state !== 'running') {
+            var r = ka.ctx.resume();
+            if (r && r.catch) r.catch(function() { /* 非手势栈解锁失败：静默，后续手势再试 */ });
+        }
+    } catch (e) {}
+}
+
 function _startLockKeepAlive() {
     if (document.visibilityState !== 'hidden') return;   // 前台暂停不需要保活
-    if (_lockKeepAliveAudio && !_lockKeepAliveAudio.paused) return;
+    if (_waKeepAlive && _waKeepAlive.active && _waKeepAlive.ctx.state === 'running') return;   // 已在保活
+    var ka = _waKeepAliveCreate();
+    if (!ka) return;
     try {
-        if (!_lockKeepAliveAudio) {
-            _lockKeepAliveAudio = document.createElement('audio');
-            _lockKeepAliveAudio.loop = true;
-            _lockKeepAliveAudio.preload = 'auto';
-            _lockKeepAliveAudio.src = _SILENT_WAV_DATAURI;
-            try { _lockKeepAliveAudio.volume = 0; } catch(e) {}
+        if (!ka.started) { ka.src.start(0); ka.started = true; }   // 只 start 一次，此后 suspend/resume 开关
+    } catch (e) { return; }
+    ka.active = true;
+    try {
+        if (ka.ctx.state !== 'running') {
+            var r = ka.ctx.resume();
+            if (r && r.catch) r.catch(function() { /* 页面被挂起等场景：静默放弃 */ });
         }
-        var p = _lockKeepAliveAudio.play();
-        if (p && p.catch) p.catch(function() { /* 页面被挂起等场景启动失败：静默放弃 */ });
-        clearTimeout(_lockKeepAliveTimer);
-        _lockKeepAliveTimer = setTimeout(_stopLockKeepAlive, _LOCK_KEEPALIVE_MS);
-        dbg('keepalive:start');
-    } catch(e) {}
+    } catch (e) {}
+    clearTimeout(_lockKeepAliveTimer);
+    _lockKeepAliveTimer = setTimeout(_stopLockKeepAlive, _LOCK_KEEPALIVE_MS);
+    dbg('keepalive:start');
 }
 
 function _stopLockKeepAlive() {
     if (_lockKeepAliveTimer) { clearTimeout(_lockKeepAliveTimer); _lockKeepAliveTimer = null; }
-    if (_lockKeepAliveAudio && !_lockKeepAliveAudio.paused) {
-        try { _lockKeepAliveAudio.pause(); dbg('keepalive:stop'); } catch(e) {}
-    }
+    var ka = _waKeepAlive;
+    if (!ka || !ka.active) return;
+    ka.active = false;
+    try {
+        if (ka.ctx.state === 'running') {   // 仅运行中才挂起（幂等）
+            var p = ka.ctx.suspend();
+            if (p && p.catch) p.catch(function() {});
+            dbg('keepalive:stop');
+        }
+    } catch (e) {}
 }
 
 function setupMediaSession() {
@@ -7724,6 +7803,8 @@ function _doLoadResume(src, rTime) {
 }
 
 function safePlay(targetAudio) {
+    _waKeepAliveWarm();   // 【v2.9.12】手势栈内预热保活 AudioContext：iOS 需手势解锁，
+                          // 锁屏暂停时（hidden、无手势栈）resume 才不被权限卡死
     return (targetAudio || audio).play().catch(function(e) {
         if (!e) return;
         if (e.name === 'NotAllowedError') {
