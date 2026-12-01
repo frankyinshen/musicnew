@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.10</title>
+    <title>英语精听播放器 v2.9.11</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1331,7 +1331,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.10</div>
+        <div class="version-tag">Build v2.9.11</div>
     </div>
 </div>
 
@@ -1515,7 +1515,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.10'
+    VERSION:         'v2.9.11'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1632,7 +1632,28 @@ var _midRetryStartTs    = 0;     // 本轮曲中守护起始时间戳（90s 上�
 var _midRetryLastTs     = 0;     // 上次重试 play() 时间戳（0 = 首个 paused tick 立即重试一次）
 var _lockLadderSeq      = 0;     // 【v2.9.9】锁屏播放阶梯令牌：每次 _lockPlay / 用户锁屏暂停递增，旧阶梯迟到回调作废（锁屏连按播放不再多阶梯并发换 src 打架）
 var _lockLadderActive   = false; // 【v2.9.9】锁屏播放阶梯进行中（含换源 pause 事件窗口）：曲中守护/前台续播让位
-var _lockSwappingSrc    = 0;      // 【v2.9.10】锁屏阶梯换源窗口计数（_lockLoadAndPlay 内部 pause+换 src 期间 >0）：'pause' 监听据此识别"程序性暂停"，不当作用户/系统中断处理
+/* 【v2.9.11】锁屏阶梯"内部预期暂停"一次性标记（取代 v2.9.10 的 _lockSwappingSrc 计数器）：
+ * 仅在 _lockLoadAndPlay 真要调用 audio.pause()（且 !audio.paused、必派发 pause 事件）的前一刻
+ * 置位；'pause' 监听消费一次即清，另设 200ms 兜底定时器 —— 只罩住这一次程序性事件，
+ * 不再覆盖整个加载等待期（旧计数器直到 canplay/2500ms 超时才归零：期间用户真按暂停
+ * 被误当成程序性暂停，playbackState/看门狗/保活的全套状态同步被屏蔽，锁屏状态失真） */
+var _lockInternalPause      = false;
+var _lockInternalPauseTimer = null;
+function _expectInternalPause() {
+    _lockInternalPause = true;
+    clearTimeout(_lockInternalPauseTimer);
+    _lockInternalPauseTimer = setTimeout(function() {
+        _lockInternalPause = false; _lockInternalPauseTimer = null;   // 兜底：pause 事件异常缺席也不长留
+    }, 200);
+}
+function _consumeInternalPause() {
+    if (!_lockInternalPause) return false;
+    _lockInternalPause = false;
+    if (_lockInternalPauseTimer) { clearTimeout(_lockInternalPauseTimer); _lockInternalPauseTimer = null; }
+    return true;
+}
+var _lockTriedSrc    = '';    // 【v2.9.11】本轮阶梯最近一次换源尝试的最终 src：阶段2 对同一 URL 不再重挂
+var _lockTriedLadder = -1;   // 【v2.9.11】与 _lockTriedSrc 配套的阶梯令牌（跨阶梯作废）
 
 var playlists   = {};
 var progressDB  = {};
@@ -2078,8 +2099,19 @@ function setupSlider() {
     var _sliderDragWasPlaying = false;
 
     var _dragResetTimer = null;
-    function onDragStart() {
+    var _lastTouchTs = 0;        // 【v2.9.11】最近一次滑杆 touchstart 时间戳：识别浏览器补发的兼容 mouse 事件
+    var _sliderDown = false;     // 【v2.9.11】"指针正按在滑杆上"。与 isDraggingSlider 分离：后者在松手后还要
+                                 // 再保持 650ms 防回弹（防 timeupdate 抢刷进度条），但那只是保护态 ——
+                                 // 期间点其他按钮引发的 window mouseup 不再被当成本次拖动的松手
+    function onDragStart(e) {
+        // 【v2.9.11】触摸后 800ms 内忽略浏览器补发的兼容 mousedown：touchend 已结算完本次
+        // 拖动并挂上 650ms 复位定时器，迟到的兼容 mousedown 会在旧版把复位定时器清掉
+        //（它自己再无对应的松手事件来重新挂上）→ isDraggingSlider 永久卡死 true，
+        // 进度条从此不再随播放刷新（移动端回归）
+        if (e && e.type === 'mousedown' && Date.now() - _lastTouchTs < 800) return;
+        if (e && e.type === 'touchstart') _lastTouchTs = Date.now();
         isDraggingSlider = true;
+        _sliderDown = true;
         // 【v2.9.10】新一次拖动先清上一轮的复位定时器：旧版 650ms 定时器无句柄，
         // 松手后 650ms 内再次按下滑杆，旧定时器会把拖动中的 isDraggingSlider
         // 误清成 false（timeupdate 中途抢刷进度条）
@@ -2091,6 +2123,10 @@ function setupSlider() {
     slider.addEventListener('pointerdown',  onDragStart);
 
     function onSliderMove() {
+        // 【v2.9.11】只置防回弹标志，不动 _sliderDown：移动端 input/change 在 touchend
+        // 之后还会补发（change 尤其晚于 touchend），若在此置 _sliderDown 会把 commitSeek
+        // 刚清掉的"按住"标志又立回来 —— 之后点其他按钮的 window mouseup 又会被误当
+        // 成滑杆松手。指针按下只由 onDragStart 认定（mousedown/touchstart/pointerdown）
         isDraggingSlider = true;
         setFill(slider.value);
         if (audio.duration) {
@@ -2105,8 +2141,19 @@ function setupSlider() {
     function commitSeek() {
         // 【修复A3】touchend/mouseup/pointerup 单次松手会连触发多次，300ms 内去重
         var nowTs = Date.now();
-        if (nowTs - _lastCommitTs < 300) return;
+        if (nowTs - _lastCommitTs < 300) {
+            // 【v2.9.11】去重早退也必须收尾：手指确实已离开滑杆（_sliderDown 清掉），
+            // 且防回弹定时器必须挂上 —— 本次"松手"可能正是本轮唯一一次真结算
+            //（前一轮定时器已被新 onDragStart 清掉），旧版直接 return 会让
+            // isDraggingSlider 卡死 true，进度条从此不再随播放刷新（移动端回归）
+            _sliderDown = false;
+            if (!_dragResetTimer) {
+                _dragResetTimer = setTimeout(function() { isDraggingSlider = false; _dragResetTimer = null; }, 650);
+            }
+            return;
+        }
         _lastCommitTs = nowTs;
+        _sliderDown = false;
         var dur = audio.duration;
         if (audio.src && audio.src !== window.location.href && dur && !isNaN(dur) && isFinite(dur)) {
             _doSeek((slider.value / 100) * dur, _sliderDragWasPlaying);
@@ -2123,8 +2170,12 @@ function setupSlider() {
     // 收不到任何 up —— 旧版 isDraggingSlider 卡死 true，进度条从此不再随播放
     // 刷新。全局捕获兜底提交（commitSeek 自带 300ms 去重，滑杆本体先收到的
     // 事件不会重复结算）
+    // 【v2.9.11】仅在指针确实按在滑杆上（_sliderDown）时才兜底结算：松手后 650ms
+    // 防回弹保护期内 isDraggingSlider 仍为 true，但那不是拖动态 —— 期间点到别的
+    // 按钮触发的 window mouseup，旧版会误当成滑杆松手又 seek 一次（saveProgress
+    // 跟着空跑，用户侧偶发"点了下按钮进度条闪一下又弹回"）
     function onGlobalRelease() {
-        if (isDraggingSlider) commitSeek();
+        if (_sliderDown) commitSeek();
     }
     window.addEventListener('mouseup',      onGlobalRelease, true);
     window.addEventListener('pointerup',    onGlobalRelease, true);
@@ -2162,14 +2213,16 @@ function setupAudioEvents() {
         // 【必删】也不要在这里调用 updateMediaPositionState()
     });
     audio.addEventListener('pause',  function() {
-        // 【v2.9.10】阶梯换源窗口内的程序性 pause（_lockLoadAndPlay 自己的
-        // audio.pause() + 换 src）：既不是用户暂停也不是系统中断 ——
+        // 【v2.9.11】一次性消费"内部预期暂停"标记（取代 v2.9.10 的 _lockSwappingSrc
+        // 计数窗口）：只有 _lockLoadAndPlay 调 audio.pause() 前置标记的那一次 pause
+        // 事件被当作程序性暂停 —— 既不是用户暂停也不是系统中断：
         //   · 不杀阶梯看门狗 / 不清验证标志（阶梯双采样正在计时）
         //   · 不把锁屏状态打成 paused/0:00（成功时 playing 分支自会接管）
-        //   · 绝不重启静音保活抢会话（_lockPlay 起步刚特意停掉保活防双元素
-        //     夺会话，这里重启会把主音频 play() 顶成假播 —— 锁屏“按好几次
-        //     播放才出声”的根因，见 _lockLoadAndPlay）
-        var _ladderSwap = (_lockSwappingSrc > 0);
+        //   · 绝不重启静音保活抢会话（保活与主音频 play() 的交接已在阶段0 完成，
+        //     这里重启会把主音频 play() 顶成假播）
+        // 之后（加载等待期内）任何新到的 pause 都按真实事件正常走全套状态同步 ——
+        // 旧计数器罩住整个等待期，用户真按暂停会被误屏蔽（锁屏状态与实际相反）
+        var _ladderSwap = _consumeInternalPause();
         dbg('event:pause' + (_ladderSwap ? ' (ladderSwap)' : ''));
         // 【v2.9.5】任意来源的暂停都终止锁屏“假播验证”看门狗：锁屏点播放触发
         // _lockVerify 的 500ms 内用户解锁并手动点了暂停时，旧版看门狗 900ms 后
@@ -2921,6 +2974,7 @@ function switchSubTrack(delta) {
             // 失败候选，多候选里坏一个就永远卡死在它身上
             _trackSubIdx = ni;
             if (_trackSub) { _subBarState = 'ok'; _renderSubBarText(); }
+            _updateSubSwitchUI();   // 【v2.9.11】切换按钮序号同步：旧版漏掉，按钮仍显示旧序号
             showToast('该字幕加载失败：' + nm);
         });
 }
@@ -3610,12 +3664,17 @@ function _clearLockNudge() {
    currentTime 不推进、锁屏时钟假跑。v2.9.1 的策略是"快速判定假播→提示点亮
    屏幕"，用户必须解锁才能继续（本轮反馈的核心痛点）。
    v2.9.4 改为积极抢救，每一层失败自动降级（全程约 6s 内出结论）：
-     阶段0  软 play() + 双采样验证（原逻辑，倍速自适应阈值）
+     阶段0  软 play() + 双采样验证（一律首跳，含已离线缓存曲目）
      阶段1  已离线缓存 → 换 Blob URL 绕过 SW/网络层（iOS 后台网络死锁根因）
-     阶段2  audio.load() 重挂当前 src 后再播（真机实测常无效，保留短超时兜底）
+     阶段2  audio.load() 重挂当前 src 后再播（真机实测常无效，保留短超时兜底；
+            同一 URL 刚试失败则跳过 —— 【v2.9.11】）
      阶段3  全部失败 → 暂停 + 锁屏标题提示点亮屏幕（v2.9.1 原兜底）
    另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活音频，把会话续住，
-   让绝大多数情况在阶段0 就直接成功。 */
+   让绝大多数情况在阶段0 就直接成功。
+   【v2.9.11】实测反馈专项：锁屏点暂停后再点继续要按好几次才播 —— 根因是已缓存
+   曲目被直接跳进阶段1（异步 _idbGet + 换源 + load()，锁屏态极易停滞，且连按
+   每次都作废在跑的阶梯重走慢路径）。现一律阶段0 起跳：MediaSession 'play' 动作
+   回调的同步栈内直接 audio.play()，保活续着的会话一按即出声；真失败再逐层降级 */
 function _lockPlay() {
     _wasPlayingBeforeHide = true;
     _clearMidTrackGuard();   // 【v2.9.9】用户明确要播：曲中系统重试守护让位（恢复交给阶梯）
@@ -3636,19 +3695,27 @@ function _lockPlay() {
     }
 
     // ---- 以下只处理"完全锁屏"场景 ----
-    _stopLockKeepAlive();        // v2.9.4：要恢复主音频了，先停静音保活
     _lockVerifyPending = true;   // 防假播验证开始：期间 playing 事件不更新锁屏状态
     _lockLadderActive = true;    // 【v2.9.9】阶梯进行中（含换源 pause 事件窗口）：曲中守护/前台续播让位
+    // 【v2.9.11】按压即反馈：锁屏面板第一时间切到"播放中"。旧版要等 playing 事件
+    //（假播时永远等不到）或双采样出结论（≥1.2s），期间面板纹丝不动 → 用户以为
+    // 没按上又连按，每次连按都作废在跑的阶梯重头再来（活锁）——"锁屏要多按几次
+    // 才播"的放大器。阶梯若最终判死，阶段3 会把状态改回 paused 并提示点亮屏幕
+    try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
 
-    // v2.9.4：已离线缓存组合直接从阶段1 开始（Blob 换轨绕过 SW/网络层，真正的快路径）
-    // 【v2.9.10】_lastLockPlayFailed 不再强制跳过阶段0：上次放弃时已显式重启静音保活
-    // 续住会话，软 play 这一轮有机会一步成功且最快；未缓存曲目跳到阶段1 只会落到
-    // 阶段2 的 2.5s 死网络重挂（必然再败）—— 每次按压都白等一整轮，越按越糟
+    // 【v2.9.11】一律从阶段0 软播放起跳（取消 v2.9.4 的 cachedOffline ? 1 : 0 跳级）：
+    //   · MediaSession 'play' 动作回调是带手势权限的同步栈，阶段0 在同一栈内直接
+    //     audio.play()。已离线缓存曲目（audio.src 多半已是 blob:）旧版却被直接踢进
+    //     异步 _idbGet + 换源 + audio.load()：手势上下文已丢、锁屏态下换源/加载极易
+    //     停滞 → canplay 迟迟不来 → 2.5s 超时 → 阶段2 再 2.5s → 判死收场。用户每按
+    //     一次都作废上一轮重走这条慢路径，越按越糟（本轮实测"点暂停后再点继续要
+    //     多按几次才播"的直接根因）
+    //   · 静音保活续着会话时软 play 一按即出声（数百毫秒）；真失败（会话被收回 /
+    //     play 被拒）再降级阶段1 换 Blob 抢救 —— 快慢两全
     // 【v2.9.5】令牌贯穿全阶梯：抢救期间用户切歌（锁屏 nexttrack 等）会递增
     // _playSeq，旧阶梯全部作废，不再把旧曲目换 Blob/重挂抢回来
     var seq = _playSeq;
-    var cachedOffline = (_currentTrackOrigUrl && _cacheStatus[_currentTrackOrigUrl] === 'cached');
-    _lockStepPlay(cachedOffline ? 1 : 0, seq, ladder);
+    _lockStepPlay(0, seq, ladder);
 }
 
 function _lockPlaySuccess(from) {
@@ -3679,6 +3746,12 @@ function _lockStepPlay(step, seq, ladder) {
     if (step === 0) {
         updateMediaPositionState(0);   // 暂停时被钉住的锁屏时钟归位防假跑
         var playPromise = audio.play();
+        // 【v2.9.11】保活改在 play() 调用之后再停（旧版 _lockPlay 一进来就停）：
+        // play() 调用的瞬间保活仍在播，音频会话零断档、无缝交接给主音频 ——
+        // 唤醒瞬间若先停保活再 play，中间有一小段"零活跃音频"，系统可能就此
+        // 收回会话把 play() 顶成假播。之后降级路径（阶段1/2 抢救期间）保活保持
+        // 已停，不会与主音频抢会话；全阶梯判死由阶段3 重启保活续住会话
+        _stopLockKeepAlive();
         if (playPromise !== undefined) {
             playPromise.catch(function(e) {
                 dbg('lockplay:softPlayReject', e && e.name);
@@ -3727,6 +3800,14 @@ function _lockStepPlay(step, seq, ladder) {
     if (step === 2) {
         var curSrc = audio.src;
         if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3, seq, ladder); return; }
+        // 【v2.9.11】同一 URL 不重挂：阶段1 刚换上的新 Blob 都没起来（canplay 不来 /
+        // 双采样判假），说明锁屏态下这个 src 就绪不了 —— 对同一 URL 再 loadRearm 一轮
+        // 2.5s 必然同样失败，纯属多烧用户 2.5s 等待；直接进阶段3 判死
+        if (_lockTriedLadder === ladder && _lockTriedSrc === curSrc) {
+            dbg('lockplay:branch', 'loadRearmSkipSame');
+            _lockStepPlay(3, seq, ladder);
+            return;
+        }
         dbg('lockplay:branch', 'loadRearm');
         _lockLoadAndPlay(curSrc, _lockResumeTime(), 2500, function(ok) {
             if (ladder !== _lockLadderSeq || seq !== _playSeq) return;
@@ -3751,15 +3832,19 @@ function _lockStepPlay(step, seq, ladder) {
     _setLockNudge('\uD83D\uDD12 请点亮屏幕后继续播放');
 }
 
-// 双采样验证：500ms 后取 t1，再 400ms 取 t2；真实推进量超阈值才算真播放。
-// 阈值按当前倍速缩放：0.5x 慢速精听时 400ms 真实推进仅 ~0.2s，固定阈值会误杀
+// 双采样验证：700ms 后取 t1，再 500ms 取 t2；真实推进量超阈值才算真播放。
+// 【v2.9.11】500/400 → 700/500：锁屏按压瞬间系统刚把 webview 从冻结态唤醒，
+// 硬件/网络未稳的前 ~500ms 可能一帧未吐 —— 旧阈值会把慢起步的真播放误判成
+// 假播，一脚踹进阶段1 换源慢路径（用户侧就是按了没反应又连按）。阶段0 现在
+// 是一律首跳，多等的 300ms 只发生在真正起不来声的坏会话上，值得
+// 阈值按当前倍速缩放：0.5x 慢速精听时 500ms 真实推进仅 ~0.25s，固定阈值会误杀
 // 【v2.9.5】seq 令牌：验证期间切歌立即作废，不再对切歌后的状态误判"假播"
 function _lockVerify(cb, seq, ladder) {
     clearTimeout(_lockPlayWatchdogTimer);
     var verifyDone = false;
     _lockPlayWatchdogTimer = setTimeout(function() {
         if (verifyDone) return;
-        if (ladder !== undefined && ladder !== _lockLadderSeq) return;   // 【v2.9.9】新一轮阶梯已接管
+        if (ladder !== undefined && ladder !== _lockLadderSeq) { dbg('lockplay:abort', 'verifyStale'); return; }   // 【v2.9.9+2.9.11】新一轮阶梯已接管（stale 记日志，连按作废可观测）
         if (seq !== undefined && seq !== _playSeq) return;   // 【v2.9.5】验证期间切歌：作废
         var t1 = audio.currentTime;
         dbg('lockplay:verify1', 't1=' + t1.toFixed(2));
@@ -3768,7 +3853,7 @@ function _lockVerify(cb, seq, ladder) {
         _lockPlayWatchdogTimer = setTimeout(function() {
             if (verifyDone) return;
             verifyDone = true;
-            if (ladder !== undefined && ladder !== _lockLadderSeq) return;   // 【v2.9.9】新一轮阶梯已接管
+            if (ladder !== undefined && ladder !== _lockLadderSeq) { dbg('lockplay:abort', 'verifyStale'); return; }   // 【v2.9.9+2.9.11】同上
             if (seq !== undefined && seq !== _playSeq) return;
             var t2 = audio.currentTime;
             var windowAdvanced = t2 - t1;
@@ -3776,8 +3861,8 @@ function _lockVerify(cb, seq, ladder) {
             var _rate = audio.playbackRate || 1;
             var _minAdv = Math.min(0.25, 0.4 * _rate * 0.6);
             cb(!audio.paused && windowAdvanced > _minAdv);
-        }, 400);
-    }, 500);
+        }, 500);
+    }, 700);
 }
 
 // 换源重启 + 播放 + 验证：canplay/loadedmetadata 就绪 → seek 回进度 → play → 采样
@@ -3788,7 +3873,8 @@ function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq, ladder) {
     function finish(ok) {
         if (done) return;
         done = true;
-        if (_lockSwappingSrc > 0) _lockSwappingSrc--;   // 【v2.9.10】换源窗口收口（各收尾路径必经此漏斗，只减一次）
+        // 【v2.9.11】_lockSwappingSrc 计数器收口已随计数器一并移除：内部预期暂停改为
+        // 一次性标记，由 'pause' 监听消费 / 200ms 兜底自清，不再依赖各收尾路径减数
         audio.removeEventListener('canplay', onReady);   // 【v2.9.9】先摘监听再判作废：过期回调也不泄漏
         audio.removeEventListener('loadedmetadata', onReady);
         audio.removeEventListener('error', onErr);
@@ -3813,13 +3899,18 @@ function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq, ladder) {
     audio.addEventListener('canplay', onReady);
     audio.addEventListener('loadedmetadata', onReady);
     audio.addEventListener('error', onErr);
-    _lockSwappingSrc++;   // 【v2.9.10】换源窗口开始：下面的 pause 是阶梯自己的程序性暂停，
-                          // 'pause' 监听不得据此杀看门狗/清验证标志/重启保活抢会话（旧版
-                          // 重启保活与主音频 play() 争夺会话顶成假播 → 连按多轮全部自败
-                          // = "息屏暂停后要点好几次播放"的根因）
+    // 【v2.9.11】只在实际会派发 pause 事件时标记"内部预期暂停"（已暂停元素的
+    // pause() 不派发事件）：'pause' 监听消费一次即清 + 200ms 兜底 —— 这一次程序性
+    // 暂停不得杀看门狗/清验证标志/重启保活抢会话（旧版保活重启与主音频 play()
+    // 争夺会话顶成假播 → 连按多轮全部自败）。也只罩这一次事件：等待期内用户
+    // 真按暂停要照常走状态同步（v2.9.10 计数器罩整窗的收紧）
+    if (!audio.paused) _expectInternalPause();
     try { audio.pause(); } catch(e) {}
     try {
-        audio.src = (src.indexOf('blob:') === 0) ? src : _toNetworkUrl(src);
+        var finalSrc = (src.indexOf('blob:') === 0) ? src : _toNetworkUrl(src);
+        _lockTriedSrc = finalSrc;      // 【v2.9.11】记录本轮阶梯已尝试换上的 src：阶段2 对同一 URL 不再重挂
+        _lockTriedLadder = ladder;
+        audio.src = finalSrc;
         audio.load();
     } catch(e) { finish(false); }
 }
@@ -3871,9 +3962,16 @@ function setupMediaSession() {
             _lockVerifyPending = false;
             _lockLadderSeq++;        // 【v2.9.9】用户明确暂停：作废在跑的锁屏阶梯（迟到回调不得再换 src 复活播放）
             _lockLadderActive = false;
+            _consumeInternalPause();   // 【v2.9.11】阶梯刚标记的"内部预期暂停"一律作废：用户真按了暂停，
+                                     // 接下来这次 pause 事件必须按真实事件走全套状态同步
             _clearMidTrackGuard();  // 【v2.9.9】曲中系统重试守护停止（用户主动停，不自动复活）
             audio.pause();
             _wasPlayingBeforeHide = false;
+            // 【v2.9.11】状态同步不再单靠元素 pause 事件：阶梯换源窗口内元素可能已处于
+            // paused（再 pause() 不派发事件），旧版此时锁屏面板的 ▶/⏸ 图标会卡在上一轮
+            // 残留值上，用户看到的状态与实际相反 → 误按、连按。此处幂等补一遍
+            try { navigator.mediaSession.playbackState = 'paused'; } catch(e) {}
+            updateMediaPositionState(0);
             // 【v2.9.4】锁屏暂停瞬间用静音保活把音频会话续住（锁屏再点播放才不会假播）
             if (document.visibilityState === 'hidden') _startLockKeepAlive();
         }],
@@ -6953,7 +7051,10 @@ function confirmImportData() {
         });
     });
 
-    if (data.payload && data.payload.progressDB) {
+    // 【v2.9.11】progressDB 必须是非数组普通对象：数组/字符串也能过旧版 truthy 检查，
+    // Object.keys 会把数组下标当 URL 写进进度库（"0"/"1"…），恢复播放位置完全失真
+    if (data.payload && data.payload.progressDB && typeof data.payload.progressDB === 'object' &&
+        !Array.isArray(data.payload.progressDB)) {
         Object.keys(data.payload.progressDB).forEach(function(url) {
             // 【v2.9.1】进度导入同样清洗：跳过 __proto__ 等危险键与非有限数值
             if (url === '__proto__' || url === 'constructor' || url === 'prototype') return;
