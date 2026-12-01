@@ -1,5 +1,5 @@
-/* 英语精听播放器 Service Worker v2.9.9 */
-var CACHE_NAME = 'player-shell-v2.9.9';
+/* 英语精听播放器 Service Worker v2.9.10 */
+var CACHE_NAME = 'player-shell-v2.9.10';
 var SHELL_URL  = '/';
 var IDB_NAME   = 'AudioOfflineCache';
 var IDB_STORE  = 'audios';
@@ -305,7 +305,12 @@ function _subRefreshFallback(forceRefresh, hasCached, cachedVal, resp) {
    no-cache 失败（服务器只允许简单请求等极端情况）时降级为原样 fetch。 */
 function _swRevalidateSubtitle(req, url, cachedVal) {
     return fetch(req, { cache: 'no-cache' })
-        .catch(function() { return fetch(req); })   // 优雅降级
+        // 【v2.9.10】明确离线不重试（只试一次原则）：旧版断网时每次请求都双倍失败等待。
+        // 在线瞬时失败仍降级原样 fetch（极老内核忽略 cache init 覆盖）
+        .catch(function(err) {
+            if (navigator.onLine === false) throw err;
+            return fetch(req);   // 优雅降级
+        })
         .then(function(resp) {
             if (!resp || resp.status !== 200) return;   // 离线/5xx：静默放弃（缓存继续有效）
             var ct = (resp.headers.get('Content-Type') || '').toLowerCase();
@@ -394,7 +399,11 @@ self.addEventListener('fetch', function(e) {
                 // v2.7.0：命中可能是 ArrayBuffer（新数据）或 string（v2.6.0 老 UTF-8 数据），都直接下发；
                 // Content-Type 用 octet-stream —— 页面端 res.arrayBuffer() + _decodeSubBuffer() 统一探测编码
                 return fetch(req, { cache: 'no-cache' })
-                    .catch(function() { return fetch(req); })   // 优雅降级：极老内核忽略 init 覆盖 / 瞬时失败
+                    // 【v2.9.10】明确离线不重试（只试一次），由 _subRefreshFallback 兜缓存
+                    .catch(function(err) {
+                        if (navigator.onLine === false) return null;
+                        return fetch(req);   // 优雅降级：极老内核忽略 init 覆盖 / 瞬时失败
+                    })
                     .then(function(resp) {
                         if (!resp || resp.status !== 200) {
                             return _subRefreshFallback(forceSubRefresh, hasCached, cachedVal, resp);
@@ -416,9 +425,12 @@ self.addEventListener('fetch', function(e) {
                         var _writeP = resp.clone().arrayBuffer().then(function(buf) {
                             if (buf && buf.byteLength > 0 && buf.byteLength <= 524288) {
                                 // 【v2.9.3】链入落盘 Promise，waitUntil 保活到事务完成
-                                // 【v2.9.6】落盘后广播（页面端清内存缓存 + 热更新当前曲目字幕）
-                                return putSubtitleBuffer(url, buf)
-                                    .then(function() { return _broadcastSubtitleUpdate(url, buf.byteLength); });
+                                // 【v2.9.10】首次落盘不再广播 subtitle-updated：页面正在直接消费
+                                // 这份响应（大小表由页面端 _noteSubSize 自行记账），旧版广播
+                                // 触发页面端清缓存 + 重新 fetch —— 同一字幕一次播放产生两次
+                                // 网络请求。广播只保留给后台 SWR 更新（_swRevalidateSubtitle：
+                                // 页面没请求过新内容才需要被通知）
+                                return putSubtitleBuffer(url, buf);
                             }
                         }).catch(function() {});
                         try { e.waitUntil(_writeP); } catch (err2) {}
@@ -538,7 +550,9 @@ self.addEventListener('fetch', function(e) {
                                 // 【修复】只缓存 200；206 等 Partial 响应会让 cache.put 抛错
                                 if (resp && resp.status === 200) {
                                     var clone = resp.clone();
-                                    return caches.open(CACHE_NAME).then(function(c) { c.put(req, clone); });
+                                    // 【v2.9.10】补 return c.put(...)：旧版没把 put 的 Promise 返回，
+                                    // e.waitUntil 在 fetch 一返回就结束 —— SW 可能提前挂起、缓存没落盘
+                                    return caches.open(CACHE_NAME).then(function(c) { return c.put(req, clone); });
                                 }
                             }).catch(function() {})
                         );
