@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.8</title>
+    <title>英语精听播放器 v2.9.9</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1329,7 +1329,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.8</div>
+        <div class="version-tag">Build v2.9.9</div>
     </div>
 </div>
 
@@ -1513,7 +1513,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.8'
+    VERSION:         'v2.9.9'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1618,6 +1618,17 @@ var _bgRetryLastTs  = 0;              // 上次重试 play() 的时间戳（0 = 
 var _BG_RETRY_EVERY_MS = 6  * 1000;   // 重试间隔：导航单次播报约 2~15s，播报间隙内即可恢复
 var _BG_RETRY_MAX_MS   = 90 * 1000;   // 重试总时长上限：超过放弃（防与其它音乐 App 长期抢焦点）
 var _lockNudgeActive = false; // 标记当前 Now Playing 标题是否被替换成了"请解锁"提示
+/* 【v2.9.9】曲中系统中断守护（微信语音输入/来电/导航播报在曲目播放【途中】抢占音频焦点）：
+ * v2.9.7 的 _bgGuardTimer 只覆盖"曲尾自动切歌瞬间被拦"；曲中被微信语音这类录音/
+ * 通话级焦点抢占时 Chrome 会直接暂停元素，焦点归还后也不代为恢复（导航播报曲中能
+ * 自愈是因为元素被 transient 挂起前正在出声，微信语音不是）→ 曲目停在半路无人救。
+ * 守护在 hidden 态每 6s 节流静默重试 play()：微信松手/通话挂断后 6s 内自动恢复；
+ * 90s 上限防与用户此时主动打开的其它媒体长期抢焦点（与 _bgGuard 同参数）。 */
+var _midTrackGuardTimer = null;   // 曲中守护句柄（setInterval）
+var _midRetryStartTs    = 0;     // 本轮曲中守护起始时间戳（90s 上限计时）
+var _midRetryLastTs     = 0;     // 上次重试 play() 时间戳（0 = 首个 paused tick 立即重试一次）
+var _lockLadderSeq      = 0;     // 【v2.9.9】锁屏播放阶梯令牌：每次 _lockPlay / 用户锁屏暂停递增，旧阶梯迟到回调作废（锁屏连按播放不再多阶梯并发换 src 打架）
+var _lockLadderActive   = false; // 【v2.9.9】锁屏播放阶梯进行中（含换源 pause 事件窗口）：曲中守护/前台续播让位
 
 var playlists   = {};
 var progressDB  = {};
@@ -2143,6 +2154,16 @@ function setupAudioEvents() {
         // 【v2.9.4】隐藏态被暂停（来电/微信电话等系统打断，不走 MediaSession
         // pause handler）也要保活，把音频会话续住，挂断后锁屏点播放才能救回
         if (document.visibilityState === 'hidden') _startLockKeepAlive();
+        // 【v2.9.9】曲中系统中断守护：hidden 态被微信语音输入/来电/导航播报抢占焦点造成的
+        // 暂停（不经 MediaSession pause handler，_wasPlayingBeforeHide 仍为 true）→ 启动节流
+        // 重试，焦点归还后自动恢复。用户经锁屏/通知栏的手动暂停已在上面 handler 先把
+        // _wasPlayingBeforeHide 置 false，不会误启动；自然播完（ended）、跟读停顿（计划内
+        // 暂停）、切歌守护、锁屏阶梯、硬重启各有标志，一律让位不插手
+        if (document.visibilityState === 'hidden' && _wasPlayingBeforeHide && !audio.ended && !audio.error &&
+            !_subShadowWaiting && !_abShadowWaiting && !_bgGuardTimer &&
+            !_lockVerifyPending && !_lastLockPlayFailed && !_lockLadderActive && !_isResumingFromLock) {
+            _startMidTrackGuard();
+        }
         // 【v2.7.0·P2-4.1】用户手动暂停：取消一切待执行的跟读自动跳回/续播
         //（计划内的跟读停顿 waiting 标志为 true，不受影响）
         if (!_subShadowWaiting && !_abShadowWaiting) _clearShadowTimers();
@@ -2161,7 +2182,12 @@ function setupAudioEvents() {
         if (document.visibilityState === 'hidden') {
             dbg('event:playing', 'hidden-branch');
             if (_lockVerifyPending) {
-                // 锁屏“防假播验证”期间不更新，等 verifyRealPlayback 出结论
+                // 【v2.9.9】playing 已到达 = 元素真实开始渲染：先恢复锁屏状态与时钟走动，
+                // 给用户"已按上"的即时反馈（旧版验证期间锁屏纹丝不动，用户以为没按上又连按，
+                // 反复重入打断阶梯 —— "锁屏要按好几次播放才出声"的诱因之一）。假播结论仍由
+                // 双采样兜底，万一判假继续降级时 playbackState 会被阶梯改回 paused
+                try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
+                updateMediaPositionState();
                 return;
             }
             // 【修复A5】后台自动下一首/线控切歌时也要同步锁屏播放状态与进度条
@@ -2175,6 +2201,7 @@ function setupAudioEvents() {
         _isResumingFromLock = false;
         _lastLockPlayFailed = false;
         _lockVerifyPending = false;
+        _lockLadderActive = false;   // 【v2.9.9】前台已真实出声：锁屏阶梯使命结束
         _clearLockNudge();
         try { audio.playbackRate = playbackRate; } catch(e) {} // 【修复A2】iOS 切歌后倍速可能被重置
         try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
@@ -3532,8 +3559,13 @@ function _clearLockNudge() {
    让绝大多数情况在阶段0 就直接成功。 */
 function _lockPlay() {
     _wasPlayingBeforeHide = true;
+    _clearMidTrackGuard();   // 【v2.9.9】用户明确要播：曲中系统重试守护让位（恢复交给阶梯）
+    _lockLadderSeq++;        // 【v2.9.9】重入互斥：锁屏连按播放 = 连续多次 _lockPlay，旧一轮阶梯
+                             //（_idbGet/换 Blob/重挂的迟到回调）一律作废 —— 旧版多阶梯并发
+                             // 交错换 audio.src 互相覆盖，表现为"按好几次才出声"
+    var ladder = _lockLadderSeq;
     var isHidden = (document.visibilityState === 'hidden');
-    dbg('lockplay:enter', 'hidden=' + isHidden + ' lastFailed=' + _lastLockPlayFailed);
+    dbg('lockplay:enter', 'hidden=' + isHidden + ' lastFailed=' + _lastLockPlayFailed + ' ladder=' + ladder);
 
     if (!isHidden) {
         // 前台场景（比如蓝牙耳机按钮触发），走最简单的正常播放即可
@@ -3547,6 +3579,7 @@ function _lockPlay() {
     // ---- 以下只处理"完全锁屏"场景 ----
     _stopLockKeepAlive();        // v2.9.4：要恢复主音频了，先停静音保活
     _lockVerifyPending = true;   // 防假播验证开始：期间 playing 事件不更新锁屏状态
+    _lockLadderActive = true;    // 【v2.9.9】阶梯进行中（含换源 pause 事件窗口）：曲中守护/前台续播让位
 
     // v2.9.4：上次锁屏播放已失败（会话疑似被收走）或"网络源 + 已离线缓存"组合，
     // 直接从阶段1 开始 —— 后台网络死锁下软 play 必然假播，不再浪费一轮采样
@@ -3554,13 +3587,14 @@ function _lockPlay() {
     // _playSeq，旧阶梯全部作废，不再把旧曲目换 Blob/重挂抢回来
     var seq = _playSeq;
     var cachedOffline = (_currentTrackOrigUrl && _cacheStatus[_currentTrackOrigUrl] === 'cached');
-    _lockStepPlay((_lastLockPlayFailed || cachedOffline) ? 1 : 0, seq);
+    _lockStepPlay((_lastLockPlayFailed || cachedOffline) ? 1 : 0, seq, ladder);
 }
 
 function _lockPlaySuccess(from) {
     dbg('lockplay:result', 'REAL-' + from);
     _lockVerifyPending = false;
     _lastLockPlayFailed = false;
+    _lockLadderActive = false;   // 【v2.9.9】阶梯功成：让位标志解除
     _clearLockNudge();
     try { navigator.mediaSession.playbackState = 'playing'; } catch(e) {}
     updateMediaPositionState();
@@ -3577,19 +3611,30 @@ function _lockResumeTime() {
 }
 
 // step：0 软播放；1 Blob 换轨（已离线缓存）；2 load 重挂当前 src；3 放弃
-function _lockStepPlay(step, seq) {
+// 【v2.9.9】ladder 令牌贯穿全阶梯：重按播放/用户暂停递增 _lockLadderSeq，旧回调作废
+function _lockStepPlay(step, seq, ladder) {
+    if (ladder !== _lockLadderSeq) { dbg('lockplay:abort', 'ladderStale'); return; }   // 【v2.9.9】新一轮阶梯已接管
     if (seq !== _playSeq) { dbg('lockplay:abort', 'seqChanged'); return; }   // 【v2.9.5】切歌后旧阶梯作废
     if (step === 0) {
         updateMediaPositionState(0);   // 暂停时被钉住的锁屏时钟归位防假跑
         var playPromise = audio.play();
         if (playPromise !== undefined) {
-            playPromise.catch(function(e) { dbg('lockplay:softPlayReject', e && e.name); });
+            playPromise.catch(function(e) {
+                dbg('lockplay:softPlayReject', e && e.name);
+                if (ladder !== _lockLadderSeq || seq !== _playSeq) return;
+                // 【v2.9.9】play() 被明确拒绝（焦点被微信语音/导航占用、无手势权限）：
+                // 不再白等 900ms 双采样，立即降级进下一层 —— 首次按压的体感等待大幅
+                // 缩短，也少一分"以为没按上"的连按（resolve 但假播的仍由双采样兜底）
+                clearTimeout(_lockPlayWatchdogTimer);
+                _lockStepPlay(1, seq, ladder);
+            });
         }
         _lockVerify(function(real) {
+            if (ladder !== _lockLadderSeq) return;
             if (seq !== _playSeq) return;
             if (real) { _lockPlaySuccess('soft'); return; }
-            _lockStepPlay(1, seq);
-        }, seq);
+            _lockStepPlay(1, seq, ladder);
+        }, seq, ladder);
         return;
     }
 
@@ -3598,35 +3643,35 @@ function _lockStepPlay(step, seq) {
         if (origUrl && _cacheStatus[origUrl] === 'cached') {
             dbg('lockplay:branch', 'blobSwap');
             _idbGet(origUrl, function(buffer) {
-                if (seq !== _playSeq) return;   // 【v2.9.5】期间已切歌：不再创建/覆盖 Blob URL
+                if (ladder !== _lockLadderSeq || seq !== _playSeq) { dbg('lockplay:abort', 'idbStale'); return; }   // 【v2.9.5+2.9.9】期间已切歌/重按：不再创建/覆盖 Blob URL
                 if (buffer && (buffer.size || buffer.byteLength) > 0) {
                     var blob = new Blob([buffer], { type: _guessMime(origUrl) });
                     _revokeCurrentObjectUrl();
                     _currentObjectUrl = URL.createObjectURL(blob);
                     _lockLoadAndPlay(_currentObjectUrl, _lockResumeTime(), 2500, function(ok) {
-                        if (seq !== _playSeq) return;
+                        if (ladder !== _lockLadderSeq || seq !== _playSeq) return;
                         if (ok) { _lockPlaySuccess('blob'); return; }
-                        _lockStepPlay(2, seq);
-                    }, seq);
+                        _lockStepPlay(2, seq, ladder);
+                    }, seq, ladder);
                 } else {
-                    _lockStepPlay(2, seq);
+                    _lockStepPlay(2, seq, ladder);
                 }
             });
         } else {
-            _lockStepPlay(2, seq);
+            _lockStepPlay(2, seq, ladder);
         }
         return;
     }
 
     if (step === 2) {
         var curSrc = audio.src;
-        if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3, seq); return; }
+        if (!curSrc || curSrc === window.location.href) { _lockStepPlay(3, seq, ladder); return; }
         dbg('lockplay:branch', 'loadRearm');
         _lockLoadAndPlay(curSrc, _lockResumeTime(), 2500, function(ok) {
-            if (seq !== _playSeq) return;
+            if (ladder !== _lockLadderSeq || seq !== _playSeq) return;
             if (ok) { _lockPlaySuccess('reload'); return; }
-            _lockStepPlay(3, seq);
-        }, seq);
+            _lockStepPlay(3, seq, ladder);
+        }, seq, ladder);
         return;
     }
 
@@ -3634,6 +3679,7 @@ function _lockStepPlay(step, seq) {
     dbg('lockplay:result', 'FAKE-locked-giveup');
     _lockVerifyPending = false;
     _lastLockPlayFailed = true;
+    _lockLadderActive = false;   // 【v2.9.9】阶梯收场：让位标志解除
     try { audio.pause(); } catch(e) {}
     try { navigator.mediaSession.playbackState = 'paused'; } catch(e) {}
     updateMediaPositionState(0);
@@ -3643,11 +3689,12 @@ function _lockStepPlay(step, seq) {
 // 双采样验证：500ms 后取 t1，再 400ms 取 t2；真实推进量超阈值才算真播放。
 // 阈值按当前倍速缩放：0.5x 慢速精听时 400ms 真实推进仅 ~0.2s，固定阈值会误杀
 // 【v2.9.5】seq 令牌：验证期间切歌立即作废，不再对切歌后的状态误判"假播"
-function _lockVerify(cb, seq) {
+function _lockVerify(cb, seq, ladder) {
     clearTimeout(_lockPlayWatchdogTimer);
     var verifyDone = false;
     _lockPlayWatchdogTimer = setTimeout(function() {
         if (verifyDone) return;
+        if (ladder !== undefined && ladder !== _lockLadderSeq) return;   // 【v2.9.9】新一轮阶梯已接管
         if (seq !== undefined && seq !== _playSeq) return;   // 【v2.9.5】验证期间切歌：作废
         var t1 = audio.currentTime;
         dbg('lockplay:verify1', 't1=' + t1.toFixed(2));
@@ -3656,6 +3703,7 @@ function _lockVerify(cb, seq) {
         _lockPlayWatchdogTimer = setTimeout(function() {
             if (verifyDone) return;
             verifyDone = true;
+            if (ladder !== undefined && ladder !== _lockLadderSeq) return;   // 【v2.9.9】新一轮阶梯已接管
             if (seq !== undefined && seq !== _playSeq) return;
             var t2 = audio.currentTime;
             var windowAdvanced = t2 - t1;
@@ -3670,20 +3718,21 @@ function _lockVerify(cb, seq) {
 // 换源重启 + 播放 + 验证：canplay/loadedmetadata 就绪 → seek 回进度 → play → 采样
 // 【v2.9.5】seq 令牌：期间切歌立即放弃旧曲目的换源重启（旧版会把用户刚切到的
 // 新曲目 src 直接覆盖回旧曲目）
-function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq) {
+function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq, ladder) {
     var done = false;
     function finish(ok) {
         if (done) return;
         done = true;
-        audio.removeEventListener('canplay', onReady);
+        audio.removeEventListener('canplay', onReady);   // 【v2.9.9】先摘监听再判作废：过期回调也不泄漏
         audio.removeEventListener('loadedmetadata', onReady);
         audio.removeEventListener('error', onErr);
         clearTimeout(timer);
+        if (ladder !== undefined && ladder !== _lockLadderSeq) { dbg('lockplay:abort', 'loadPlay-ladder'); return; }   // 【v2.9.9】新一轮阶梯已接管
         if (seq !== undefined && seq !== _playSeq) { dbg('lockplay:abort', 'loadPlay-seq'); return; }   // 【v2.9.5】切歌：放弃旧抢救
         if (!ok) { cb(false); return; }
         var p = audio.play();
         if (p !== undefined) p.catch(function(e) { dbg('lockplay:loadPlayReject', e && e.name); });
-        _lockVerify(cb, seq);
+        _lockVerify(cb, seq, ladder);
     }
     var onReady = function() {
         if (audio.readyState < 1) return;
@@ -3750,6 +3799,9 @@ function setupMediaSession() {
         ['pause', function() {
             clearTimeout(_lockPlayWatchdogTimer);
             _lockVerifyPending = false;
+            _lockLadderSeq++;        // 【v2.9.9】用户明确暂停：作废在跑的锁屏阶梯（迟到回调不得再换 src 复活播放）
+            _lockLadderActive = false;
+            _clearMidTrackGuard();  // 【v2.9.9】曲中系统重试守护停止（用户主动停，不自动复活）
             audio.pause();
             _wasPlayingBeforeHide = false;
             // 【v2.9.4】锁屏暂停瞬间用静音保活把音频会话续住（锁屏再点播放才不会假播）
@@ -3811,6 +3863,8 @@ function _settleCurrentTrack() {
     // 刚起播（currentTime=0 且未推进）可能被误判 frozen 拉进 _lockPlay，
     // 把用户刚切到的歌换源重挂、断点重设
     if (_bgGuardTimer) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; }
+    _clearMidTrackGuard();      // 【v2.9.9】曲中守护一并清：切歌后由 playTrack 的 _bgGuard 接管
+    _lockLadderActive = false;  // 【v2.9.9】切歌：在跑的锁屏抢救阶梯让位（_playSeq 递增已令其回调作废）
     if (!audio.src || audio.src === window.location.href) return;
     if (audio.ended) {
         if (!audio.paused) _commitStatsDelta();   // 只补最后一截统计（timeupdate 到不了的部分）
@@ -3833,6 +3887,57 @@ function _bgRetryPlay() {
         var p = audio.play();
         if (p && p.catch) p.catch(function(e) { dbg('bgNext:retryReject', e && e.name); });
     } catch(e) {}
+}
+
+/* ===== 【v2.9.9】曲中系统中断守护：微信语音输入/来电/导航播报在曲目播放途中抢占
+   音频焦点 → Chrome 直接暂停元素且焦点归还后不代为恢复（曲尾切歌场景归 _bgGuardTimer，
+   本守护只管"曲中"）。启停由 'pause' 事件处理器 / 切歌结算 / 锁屏阶梯调度：
+   · tick 1.5s：切歌 / 回前台 / 播完 / 媒体错误 / 用户停 / 阶梯接管 / 切歌守护接管 → 让位退出；
+   · 暂停中：每 6s 静默重试 play()（首个 tick 立即一次），90s 上限放弃；
+   · 恢复后：双采样确认真出声（防 iOS 假播"无声播放中"），假播送 _lockPlay 阶梯。 */
+function _clearMidTrackGuard() {
+    if (_midTrackGuardTimer) { clearInterval(_midTrackGuardTimer); _midTrackGuardTimer = null; }
+}
+function _startMidTrackGuard() {
+    _clearMidTrackGuard();
+    _midRetryStartTs = Date.now();
+    _midRetryLastTs  = 0;   // 0 = 首个 paused tick 立即重试一次（覆盖瞬时焦点闪断）
+    var seq = _playSeq;
+    var midLast = -1;       // 恢复后的假播检测基线
+    dbg('midGuard:start');
+    _midTrackGuardTimer = setInterval(function() {
+        if (seq !== _playSeq || document.visibilityState !== 'hidden' || _bgGuardTimer) {
+            _clearMidTrackGuard();   // 切歌 / 回前台（恢复交前台路径）/ 切歌守护接管
+            return;
+        }
+        if (audio.ended || audio.error) { _clearMidTrackGuard(); return; }   // 播完/错误：交给各自流程
+        if (!_wasPlayingBeforeHide || _lockVerifyPending || _lastLockPlayFailed || _lockLadderActive) {
+            _clearMidTrackGuard();   // 用户已停 / 锁屏阶梯接管
+            return;
+        }
+        if (Date.now() - _midRetryStartTs > _BG_RETRY_MAX_MS) {
+            _clearMidTrackGuard(); dbg('midGuard:giveup', 'retryTimeout');
+            return;
+        }
+        if (!audio.paused) {
+            // 恢复中：双采样确认真出声（假播 = paused 读 false 但 currentTime 冻结）
+            if (midLast < 0) { midLast = audio.currentTime; return; }   // 记基线，下轮确认
+            if (audio.currentTime - midLast > 0.25) {
+                _pausedWhileHidden = false;   // 焦点归还自动恢复成功：回前台不再弹"点击播放继续"
+                _clearMidTrackGuard(); dbg('midGuard:ok');
+                return;
+            }
+            _clearMidTrackGuard(); dbg('midGuard:fakePlay');   // 假播：送锁屏抢救阶梯
+            _lockPlay();
+            return;
+        }
+        var now = Date.now();
+        if (now - _midRetryLastTs >= _BG_RETRY_EVERY_MS) {   // 首轮 _midRetryLastTs=0 必然成立：立即重试
+            _midRetryLastTs = now;
+            dbg('midGuard:sysPausedRetry');
+            _bgRetryPlay();   // 静默重试：微信松手/通话挂断后焦点归还即恢复
+        }
+    }, 1500);
 }
 
 function playTrack(index) {
@@ -3917,6 +4022,7 @@ function playTrack(index) {
             // 句柄存全局 _bgGuardTimer，_settleCurrentTrack 切歌时顺手清掉。
             var _bgLast = -1, _bgTicks = 0, _bgReadyTicks = 0;
             clearInterval(_bgGuardTimer);
+            _clearMidTrackGuard();   // 【v2.9.9】切歌守护接管：曲中守护让位（结算处已清，这里兜住"结算 pause 事件后启动"的竞态）
             _bgRetryStartTs = Date.now();   // 【v2.9.7】本轮守护起点：系统中断重试的 90s 上限从这里计时
             _bgRetryLastTs  = 0;            // 0 = 首个 paused tick 立即允许重试一次（覆盖瞬时焦点闪断）
             _bgGuardTimer = setInterval(function() {
@@ -4349,9 +4455,13 @@ document.addEventListener('visibilitychange', function() {
         // 【v2.9.7】后台自动下一首仍卡在"系统中断"上（导航播报/来电占用音频焦点，
         // 守护重试还在等焦点）：回前台后无手势限制，直接续播，不再让用户手动点播放
         var _fgResumedByGuard = false;
-        if (_bgGuardTimer && audio.paused && _wasPlayingBeforeHide && !_lockVerifyPending && !_lastLockPlayFailed) {
-            dbg('bgNext:fgResume');
+        // 【v2.9.9】扩展：曲中守护存活（微信语音输入/来电等曲中系统中断，90s 窗口内用户没主动
+        // 停过）→ 回前台同样直接续播，不再只弹"点击播放继续"；锁屏阶梯运行中则让位给阶梯
+        if ((_bgGuardTimer || _midTrackGuardTimer) && audio.paused && _wasPlayingBeforeHide &&
+            !_lockVerifyPending && !_lastLockPlayFailed && !_lockLadderActive) {
+            dbg(_midTrackGuardTimer ? 'midGuard:fgResume' : 'bgNext:fgResume');
             safePlay();
+            _clearMidTrackGuard();   // 【v2.9.9】前台已接管恢复：曲中守护立即收工（不等下个 tick 自杀）
             // 【v2.9.8】play() 的 'play' 事件是异步派发的，此刻 _pausedWhileHidden 往往仍为 true
             //（后台切歌卡在导航播报期间触发过 pause 事件）—— 不先清掉，下面的恢复块会立即
             // 撞进"系统中断暂停"分支：刚续播成功又把 _wasPlayingBeforeHide 置 false、弹出
