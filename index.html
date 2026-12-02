@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.12</title>
+    <title>英语精听播放器 v2.9.13</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1331,7 +1331,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.12</div>
+        <div class="version-tag">Build v2.9.13</div>
     </div>
 </div>
 
@@ -1515,7 +1515,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.12'
+    VERSION:         'v2.9.13'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -3678,14 +3678,15 @@ function _clearLockNudge() {
      阶段2  audio.load() 重挂当前 src 后再播（真机实测常无效，保留短超时兜底；
             同一 URL 刚试失败则跳过 —— 【v2.9.11】）
      阶段3  全部失败 → 暂停 + 锁屏标题提示点亮屏幕（v2.9.1 原兜底）
-   另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活（v2.9.12 起为 Web Audio，
-   不进 MediaSession/不占 Now Playing）把会话续住，
+   另配合 _startLockKeepAlive()：锁屏暂停瞬间起静音保活（v2.9.13 回摆为 <audio>
+   元素版——WebAudio 后台撑不过 4 秒且 resume 需前台手势；其"保活元素误导锁屏
+   ▶/⏸"的副作用由 pauseAsPlay 转发对冲，见 setupMediaSession）把会话续住，
    让绝大多数情况在阶段0 就直接成功。
    【v2.9.11】实测反馈专项：锁屏点暂停后再点继续要按好几次才播 —— 根因是已缓存
    曲目被直接跳进阶段1（异步 _idbGet + 换源 + load()，锁屏态极易停滞，且连按
    每次都作废在跑的阶梯重走慢路径）。现一律阶段0 起跳：MediaSession 'play' 动作
    回调的同步栈内直接 audio.play()，保活续着的会话一按即出声；真失败再逐层降级 */
-function _lockPlay() {
+function _lockPlay(skipSoft) {
     _wasPlayingBeforeHide = true;
     _clearMidTrackGuard();   // 【v2.9.9】用户明确要播：曲中系统重试守护让位（恢复交给阶梯）
     _lockLadderSeq++;        // 【v2.9.9】重入互斥：锁屏连按播放 = 连续多次 _lockPlay，旧一轮阶梯
@@ -3725,6 +3726,15 @@ function _lockPlay() {
     // 【v2.9.5】令牌贯穿全阶梯：抢救期间用户切歌（锁屏 nexttrack 等）会递增
     // _playSeq，旧阶梯全部作废，不再把旧曲目换 Blob/重挂抢回来
     var seq = _playSeq;
+    // 【v2.9.13】skipSoft 直跳阶段1：midGuard 的 fakePlay / bgGuard 的 frozen
+    // 已双采样确认元素"假播"（paused=false 但 currentTime 冻结）—— 这种会话下
+    // 阶段0 软 play() 几乎必然再次假播、白烧 1.2s 双采样。调用方传入 true 时直接
+    // 从阶段1（Blob 换轨）抢救；先停保活再换源，避免保活元素与新源抢会话
+    if (skipSoft) {
+        _stopLockKeepAlive();
+        _lockStepPlay(1, seq, ladder);
+        return;
+    }
     _lockStepPlay(0, seq, ladder);
 }
 
@@ -3943,75 +3953,66 @@ function _lockLoadAndPlay(src, rTime, timeoutMs, cb, seq, ladder) {
     } catch(e) { finish(false); }
 }
 
-/* ===== 【v2.9.12】锁屏静音保活（Web Audio 版） =====
-   锁屏暂停的瞬间系统就开始倒计时收会话，需要一段静音的音频活动把会话续住，
-   锁屏再点播放才能直接恢复（配合上面的阶梯）。
-   v2.9.4~v2.9.11 用第二个 <audio loop> 元素循环播放静音 WAV 续会话 —— 真机实测
-   该元素会被 iOS 当作"正在播放的媒体"抢注 Now Playing：主音频已暂停、保活元素
-   还在播时，锁屏 ▶/⏸ 按钮状态与实际相反，"点继续"先被当成 pause 动作吞掉 ——
-   锁屏点暂停后再点继续要多按几次（v2.9.11 修掉跳级/连按活锁后仍残留，本轮的
-   最后一块拼图）。改为 Web Audio 实现：单例 AudioContext + 1 秒全零 AudioBuffer
-   循环源 → GainNode(0) → destination —— WebAudio 不进 MediaSession、不占
-   Now Playing，锁屏按钮状态只随主音频走。
-   - ctx/节点仅创建一次；BufferSource 只能 start() 一次，此后用 ctx.suspend()/
-     resume() 开关，不销毁重建
+/* ===== 【v2.9.13】锁屏静音保活（<audio> 版：回归 + 反劫持） =====
+   锁屏暂停的瞬间系统就开始倒计时收会话，需要一段【非静音元素、纯静音内容】的
+   循环音频把页面的音频会话续住，锁屏再点播放才能直接恢复（配合上面的阶梯）。
    - 只在页面隐藏时启动；恢复播放 / 回前台自动停；10 分钟未恢复自动放弃（防耗电）
-   - AudioContext 需手势解锁：safePlay()（用户点播放的同步栈）里 _waKeepAliveWarm()
-     先建好并 resume；锁屏暂停时（hidden、无手势栈）直接续用；resume 被拒则静默
-     降级（等价于无保活，阶梯仍可救）
-   - 全程 try/catch 静默失败（如页面已被系统挂起），不影响任何主流程 */
-var _waKeepAlive = null;          // 单例：{ ctx, src, gain, started, active }
+   - iOS 忽略 volume 属性，但音频内容本身是静音，不会出声
+   - 全程 try/catch 静默失败（如页面已被系统挂起），不影响任何主流程
+   【v2.9.13 决策回摆】v2.9.12 曾把本保活换成 Web Audio（静音 AudioContext 循环
+   图）以摆脱"保活元素劫持锁屏 ▶/⏸ 状态"——真机两轮实测推翻：
+   · AudioContext 在后台撑不过 ~4 秒（iOS 只认"正在播放的媒体元素"续会话，
+     静音 WebAudio 图不是媒体元素，页面挂起时一并挂起）——实测锁屏停 4.5s 后
+     阶梯全部 delta=0 失败（FAKE-locked-giveup）；
+   · ctx.resume() 需前台手势：第 1 次锁屏暂停能保活，纯属前台 safePlay() 预热
+     后 ctx 从未 suspend 过；第 1 次恢复时 _stopLockKeepAlive() 把 ctx
+     suspend，第 2 次锁屏暂停时后台无手势 resume 被拒 → 保活必失败（真机
+     "第 1 次能恢复、第 2 次不行"完全吻合）；
+   · safePlay() 常驻 running 的 AudioContext 与微信录音的麦克风会话冲突，
+     破坏了 v2.9.10 已修好的微信语音自动恢复。
+   而 <audio> 保活真机实测能稳住 21 秒以上的锁屏会话（REAL-blob 一次起播）且
+   不碰微信语音。唯一副作用（保活元素在播 → iOS 锁屏把 ▶/⏸ 面板显示成
+   "播放中⏸"，用户点"继续"被派发成 MediaSession 'pause' 而非 'play'）改由
+   setupMediaSession() 的 pauseAsPlay 转发 + 下方 'playing' 状态回写对冲 */
+var _SILENT_WAV_DATAURI = 'data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+var _lockKeepAliveAudio = null;
+var _keepAliveActive  = false;   // 【v2.9.13】保活逻辑态（元素真实在播与否以 !paused 为准）
+var _keepAliveStartTs = 0;       // 【v2.9.13】本次保活启动时刻：pauseAsPlay 的 350ms 防抖基准
 var _lockKeepAliveTimer = null;
 var _LOCK_KEEPALIVE_MS = 10 * 60 * 1000;
 
-function _waKeepAliveCreate() {
-    if (_waKeepAlive) return _waKeepAlive;
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;   // 不支持 Web Audio：静默降级（不再建第二个 <audio> 元素）
-    try {
-        var ctx = new AC();
-        var rate = ctx.sampleRate || 44100;
-        var buf = ctx.createBuffer(1, rate, rate);   // 1 秒全零静音缓冲（createBuffer 初始即全零）
-        var src = ctx.createBufferSource();
-        src.buffer = buf;
-        src.loop = true;
-        var gain = ctx.createGain();
-        gain.gain.value = 0;   // 零增益：图在跑、永不出声
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        _waKeepAlive = { ctx: ctx, src: src, gain: gain, started: false, active: false };
-    } catch (e) { _waKeepAlive = null; }
-    return _waKeepAlive;
-}
-
-// 【v2.9.12】手势内预热：用户点播放的同步栈里建好并 resume AudioContext，
-// 锁屏暂停时（hidden、无手势栈）resume 才不被 iOS 的手势权限卡死
-function _waKeepAliveWarm() {
-    var ka = _waKeepAliveCreate();
-    if (!ka) return;
-    try {
-        if (ka.ctx.state !== 'running') {
-            var r = ka.ctx.resume();
-            if (r && r.catch) r.catch(function() { /* 非手势栈解锁失败：静默，后续手势再试 */ });
-        }
-    } catch (e) {}
+function _ensureLockKeepAliveAudio() {
+    if (_lockKeepAliveAudio) return _lockKeepAliveAudio;
+    _lockKeepAliveAudio = document.createElement('audio');
+    _lockKeepAliveAudio.loop = true;
+    _lockKeepAliveAudio.preload = 'auto';
+    _lockKeepAliveAudio.src = _SILENT_WAV_DATAURI;
+    try { _lockKeepAliveAudio.volume = 0; } catch(e) {}
+    // 【v2.9.13】反劫持对冲：保活元素一起播，iOS 锁屏就把 ▶/⏸ 切成"播放中⏸"、
+    // Now Playing 时钟假跑 —— 起播瞬间把面板强制刷回"已暂停"：状态仍随主音频
+    // 走、时钟钉死、元数据保持主曲目（nudge 提示态不覆盖）。锁屏因此尽量显示 ▶
+    //（点击直派 'play'）；即便系统仍按"播放中"派发 'pause'，也由
+    // setupMediaSession() 的 pauseAsPlay 转发兜住
+    _lockKeepAliveAudio.addEventListener('playing', function() {
+        if (!_keepAliveActive || !audio.paused) return;   // 主音频已在播：绝不能把面板刷成 paused
+        try { navigator.mediaSession.playbackState = 'paused'; } catch(e) {}
+        updateMediaPositionState(0);
+        if (!_lockNudgeActive && playList[currentTrackIndex]) updateMediaSession(playList[currentTrackIndex]);
+    });
+    return _lockKeepAliveAudio;
 }
 
 function _startLockKeepAlive() {
     if (document.visibilityState !== 'hidden') return;   // 前台暂停不需要保活
-    if (_waKeepAlive && _waKeepAlive.active && _waKeepAlive.ctx.state === 'running') return;   // 已在保活
-    var ka = _waKeepAliveCreate();
+    var ka = _ensureLockKeepAliveAudio();
     if (!ka) return;
+    if (_keepAliveActive && !ka.paused) return;   // 已在保活（不重置 10 分钟定时器）
+    _keepAliveActive = true;
+    _keepAliveStartTs = Date.now();
     try {
-        if (!ka.started) { ka.src.start(0); ka.started = true; }   // 只 start 一次，此后 suspend/resume 开关
-    } catch (e) { return; }
-    ka.active = true;
-    try {
-        if (ka.ctx.state !== 'running') {
-            var r = ka.ctx.resume();
-            if (r && r.catch) r.catch(function() { /* 页面被挂起等场景：静默放弃 */ });
-        }
-    } catch (e) {}
+        var p = ka.play();
+        if (p && p.catch) p.catch(function() { /* 页面被挂起等场景启动失败：静默放弃 */ });
+    } catch(e) {}
     clearTimeout(_lockKeepAliveTimer);
     _lockKeepAliveTimer = setTimeout(_stopLockKeepAlive, _LOCK_KEEPALIVE_MS);
     dbg('keepalive:start');
@@ -4019,16 +4020,10 @@ function _startLockKeepAlive() {
 
 function _stopLockKeepAlive() {
     if (_lockKeepAliveTimer) { clearTimeout(_lockKeepAliveTimer); _lockKeepAliveTimer = null; }
-    var ka = _waKeepAlive;
-    if (!ka || !ka.active) return;
-    ka.active = false;
-    try {
-        if (ka.ctx.state === 'running') {   // 仅运行中才挂起（幂等）
-            var p = ka.ctx.suspend();
-            if (p && p.catch) p.catch(function() {});
-            dbg('keepalive:stop');
-        }
-    } catch (e) {}
+    _keepAliveActive = false;
+    if (_lockKeepAliveAudio && !_lockKeepAliveAudio.paused) {
+        try { _lockKeepAliveAudio.pause(); dbg('keepalive:stop'); } catch(e) {}
+    }
 }
 
 function setupMediaSession() {
@@ -4037,6 +4032,18 @@ function setupMediaSession() {
     var handlers = [
         ['play', function() { _lockPlay(); }],   // v2.9.4：统一入口，四层重试阶梯（见 _lockPlay）
         ['pause', function() {
+            // 【v2.9.13】pauseAsPlay 转发：保活 <audio> 在播期间，iOS 锁屏把 ▶/⏸
+            // 面板显示成"播放中⏸"。用户想继续听、按锁屏按钮时，系统按面板状态
+            // 派发的是 MediaSession 'pause' 而非 'play'（真机日志：连按 9 次全是
+            // keepalive:start、无一 lockplay:enter —— 死循环实锤）。此时主音频
+            // 本来就处于暂停态（保活启动的前提），这次"暂停"无主音频可停 ——
+            // 用户点击的真实意图只能是继续播放。>350ms 防抖：刚起保活瞬间补发
+            // 的 pause 噪声不转发；阶梯在跑时保活必已停（step 0 停保活），不会误伤
+            if (document.visibilityState === 'hidden' && audio.paused && _keepAliveActive &&
+                (Date.now() - _keepAliveStartTs > 350)) {
+                dbg('ms:pauseAsPlay');
+                return _lockPlay();
+            }
             clearTimeout(_lockPlayWatchdogTimer);
             _lockVerifyPending = false;
             _lockLadderSeq++;        // 【v2.9.9】用户明确暂停：作废在跑的锁屏阶梯（迟到回调不得再换 src 复活播放）
@@ -4176,7 +4183,7 @@ function _startMidTrackGuard() {
                 return;
             }
             _clearMidTrackGuard(); dbg('midGuard:fakePlay');   // 假播：送锁屏抢救阶梯
-            _lockPlay();
+            _lockPlay(true);   // 【v2.9.13】假播已被双采样实锤：直跳阶段1，不再白烧阶段0
             return;
         }
         var now = Date.now();
@@ -4196,6 +4203,8 @@ function playTrack(index) {
     if (index < 0 || index >= playList.length) return;
     var track = playList[index];
     if (!track) return;   // v2.9.4：防御（shuffleOrder 残留等可能取到 undefined）
+    _stopLockKeepAlive();   // 【v2.9.13】切歌先停保活：暂停态保活期间按"下一首"，
+                            // 残留的保活 <audio> 会占着会话、误导锁屏面板与新曲起播
     _settleCurrentTrack();   // 【v2.9.5】先结算上一首，再动任何会话指针
     clearTimeout(_autoNextTimer);
     clearTimeout(_lockPlayWatchdogTimer);
@@ -4333,7 +4342,7 @@ function playTrack(index) {
                 _bgReadyTicks++;                                                  // 元数据就绪后的采样次数
                 if (_bgLast >= 0 && audio.currentTime - _bgLast > 0.25) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; return; }  // 真实在播
                 _bgLast = audio.currentTime;
-                if (_bgReadyTicks >= 3) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; dbg('bgNext:stuck', 'frozen'); _lockPlay(); }
+                if (_bgReadyTicks >= 3) { clearInterval(_bgGuardTimer); _bgGuardTimer = null; dbg('bgNext:stuck', 'frozen'); _lockPlay(true); }   // 【v2.9.13】frozen 已实锤：直跳阶段1（noMeta 不在此列，仍走阶段0）
             }, 1500);
         } else {
             var _metaLoaded = false;
@@ -7803,8 +7812,8 @@ function _doLoadResume(src, rTime) {
 }
 
 function safePlay(targetAudio) {
-    _waKeepAliveWarm();   // 【v2.9.12】手势栈内预热保活 AudioContext：iOS 需手势解锁，
-                          // 锁屏暂停时（hidden、无手势栈）resume 才不被权限卡死
+    // 【v2.9.13】Web Audio 保活预热已随该方案整体移除：常驻 running 的
+    // AudioContext 会与微信录音的麦克风会话冲突（v2.9.12 真机实测回归）
     return (targetAudio || audio).play().catch(function(e) {
         if (!e) return;
         if (e.name === 'NotAllowedError') {
