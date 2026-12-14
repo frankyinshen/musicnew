@@ -1,5 +1,5 @@
-/* 英语精听播放器 Service Worker v2.9.14 */
-var CACHE_NAME = 'player-shell-v2.9.14';
+/* 英语精听播放器 Service Worker v2.9.15 */
+var CACHE_NAME = 'player-shell-v2.9.15';
 var SHELL_URL  = '/';
 var IDB_NAME   = 'AudioOfflineCache';
 var IDB_STORE  = 'audios';
@@ -29,13 +29,18 @@ var _swIDB = null; // 复用 IDB 连接，避免频繁 indexedDB.open
 var _cachedAudioKeySet = {};
 var _audioKeysReady = false;
 var _audioKeysInflight = null;   // 【v2.9.5】在途初始化 Promise：多个音频请求同时到达时合并，不重复 getAllKeys
+var _audioKeyGen = 0;           // 【v2.9.15】初始化代号：getAllKeys 在途期间发生 clear-audio-cache 则自增，回调结果作废
 var _AUDIO_MEM_MAX = 15 * 1048576;   // 仅缓存 <=15MB 的音频进内存（防长音频撑爆 SW 进程）
 var _AUDIO_MEM_TTL = 60000;          // 60 秒无访问自动释放引用
 
 function _initAudioKeySet() {
     if (_audioKeysReady) return Promise.resolve();
     if (_audioKeysInflight) return _audioKeysInflight;
+    var _gen = ++_audioKeyGen;   // 【v2.9.15】本次初始化代号
     var p = _openIDB().then(function(db) {
+        // 【v2.9.15】open/getAllKeys 在途期间发生了 clear-audio-cache：代号已过期，
+        // 清空前的旧键不得再写回集合（旧版竞态把清空“复活”），直接丢弃本次结果
+        if (_gen !== _audioKeyGen) return;
         // 【v2.9.3 修复】打开失败（iOS 回收后重开失败/隐私模式等）不标记就绪：
         // 旧版置 true 会拿空集合把已缓存音频全部同步放行到网络，离线播放失灵。
         // 保持未就绪 → 下一个音频请求重试初始化（音频分支已有 not-ready 兑底路径）
@@ -48,6 +53,7 @@ function _initAudioKeySet() {
             try {
                 var req = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).getAllKeys();
                 req.onsuccess = function() {
+                    if (_gen !== _audioKeyGen) { resolve(); return; }   // 【v2.9.15】同上：过期结果丢弃，不写回旧键
                     (req.result || []).forEach(function(k) { _cachedAudioKeySet[k] = true; });
                     _audioKeysReady = true;
                     resolve();
@@ -115,6 +121,7 @@ self.addEventListener('message', function(e) {
     } else if (msg.type === 'clear-audio-cache') {
         _swAudioCache = { url: null, buffer: null, ts: 0 };
         _cachedAudioKeySet = {};   // v2.7.0：键集合一并清空（全部放行直连）
+        _audioKeyGen++;            // 【v2.9.15】作废在途 getAllKeys 回调（见 _initAudioKeySet）
         _swSubCache = {};
         _swSubCacheKeys = [];
     } else if (msg.type === 'skip-waiting') {
@@ -275,14 +282,6 @@ function putSubtitleBuffer(url, buffer) {
     });
 }
 
-function _guessSubMime(url) {
-    var u = url.toLowerCase().split('?')[0];
-    if (u.slice(-4) === '.lrc') return 'text/plain; charset=utf-8';
-    if (u.slice(-4) === '.srt') return 'text/plain; charset=utf-8';
-    if (u.slice(-4) === '.ass') return 'text/plain; charset=utf-8';
-    return 'text/plain; charset=utf-8';
-}
-
 /* ====================== 【v2.9.6】字幕 SWR 后台更新 ====================== */
 
 /* 强制刷新（cache:'reload'/'no-store'）失败 / 响应非法时的回退：
@@ -398,7 +397,10 @@ self.addEventListener('fetch', function(e) {
                 // 强制刷新 或 未命中：走网络
                 // v2.7.0：命中可能是 ArrayBuffer（新数据）或 string（v2.6.0 老 UTF-8 数据），都直接下发；
                 // Content-Type 用 octet-stream —— 页面端 res.arrayBuffer() + _decodeSubBuffer() 统一探测编码
-                return fetch(req, { cache: 'no-cache' })
+                // 【v2.9.15】强制刷新保持页面同款 cache:'reload'（绕过一切 HTTP/CDN
+                // 缓存）：旧版统一下改成 no-cache，多数 CDN 对 no-cache 只发条件校验
+                // 也能更新，但与页面意图不一致；普通未命中请求仍用 no-cache
+                return fetch(req, { cache: forceSubRefresh ? 'reload' : 'no-cache' })
                     // 【v2.9.10】明确离线不重试（只试一次），由 _subRefreshFallback 兜缓存
                     .catch(function(err) {
                         if (navigator.onLine === false) return null;
