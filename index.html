@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.14</title>
+    <title>英语精听播放器 v2.9.15</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1331,7 +1331,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.14</div>
+        <div class="version-tag">Build v2.9.15</div>
     </div>
 </div>
 
@@ -1528,7 +1528,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.14'
+    VERSION:         'v2.9.15'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -2300,6 +2300,10 @@ function setupAudioEvents() {
 
         if (document.visibilityState === 'hidden') {
             dbg('event:playing', 'hidden-branch');
+            // 【v2.9.15】后台分支同样回写倍速：iOS 切歌/系统中断恢复（微信语音、
+            // 导航播报结束自动续播）后 playbackRate 可能被重置，旧版只有前台分支
+            // 有这行，后台恢复的歌悄悄变回 1.0x
+            try { audio.playbackRate = playbackRate; } catch(e) {}
             if (_lockVerifyPending) {
                 // 【v2.9.9】playing 已到达 = 元素真实开始渲染：先恢复锁屏状态与时钟走动，
                 // 给用户"已按上"的即时反馈（旧版验证期间锁屏纹丝不动，用户以为没按上又连按，
@@ -2834,9 +2838,20 @@ function _subtitleCandidates(trackUrl, trackName) {
     if (base) {
         // v2.8.0：目录索引可能是多字幕数组（含 .zh / .en 等语言后缀变体），
         // 与 parseDirectoryJSON 同源同序（无后缀优先，lrc > srt > ass），全部收进候选（去重），猜词探测殿后
+        // 【v2.9.15】目录索引只代表“正在浏览的目录”：跨目录播放（播 A 目录、
+        // 浏览切到 B 目录）时会串配 B 目录的同名字幕 —— 先按解码后目录前缀
+        // 过滤，只保留与 trackUrl 同目录的条目，其余交给下方同目录猜词候选
         var knownList = _matchSubUrlsForBase(base);
+        var dirDec = '';
+        try { dirDec = decodeURIComponent(dirUrl); } catch(e) { dirDec = dirUrl; }
         for (var q = 0; q < knownList.length; q++) {
-            if (cands.indexOf(knownList[q]) < 0) cands.push(knownList[q]);
+            var ku = knownList[q];
+            if (cands.indexOf(ku) >= 0) continue;
+            var kuSlash = String(ku).lastIndexOf('/');
+            var kuDec = '';
+            try { kuDec = decodeURIComponent(String(ku).slice(0, kuSlash + 1)); } catch(e) { kuDec = String(ku).slice(0, kuSlash + 1); }
+            if (dirDec && kuDec !== dirDec) continue;
+            cands.push(ku);
         }
         for (var i = 0; i < SUBTITLE_EXTS.length; i++) {
             var u = dirUrl + base + '.' + SUBTITLE_EXTS[i];
@@ -2847,11 +2862,31 @@ function _subtitleCandidates(trackUrl, trackName) {
 }
 
 // ---- v2.7.0：按 URL 找当前浏览目录里已索引的音频条目（含 dirIndexed/subUrl 元数据） ----
-function _findTrackItemByUrl(url) {
+function _findTrackItemByUrl(url, browseOnly) {
     for (var i = 0; i < browseAudioList.length; i++) {
         if (browseAudioList[i].url === url && browseAudioList[i].dirIndexed) return browseAudioList[i];
     }
+    // 【v2.9.15】跨目录播放兑底（browseOnly 时跳过）：播放目录 A、浏览切到 B 后，
+    // 播放队列 playList 里仍持有 A 的条目对象（slice 浅拷贝，带着 dirIndexed 与
+    // subUrls 元数据）—— 旧版查无此曲即退回猜词候选，可能把 B 目录的同名字幕
+    // 错配给 A 的音频；恢复会话的队列条目同样因此拿到正确 subUrls
+    if (!browseOnly) {
+        for (var j = 0; j < playList.length; j++) {
+            if (playList[j] && playList[j].url === url && playList[j].dirIndexed) return playList[j];
+        }
+    }
     return null;
+}
+
+/* 【v2.9.15】无字幕状态统一收尾：底部字幕条收起之外，全屏面板的标题与句子
+   列表也要同步清空 —— 字幕面板开着时切到无字幕曲目，旧版只收起字幕条，
+   面板里仍显示上一首歌的标题与全部句子 */
+function _setSubStateNone() {
+    _subBarState = 'none';
+    _renderSubBarText();
+    var tt = document.getElementById('subTrackTitle');
+    if (tt) tt.textContent = '';
+    if (_isSubSheetOpen()) _renderSubSheetList();
 }
 
 // ---- 播放切歌入口：重置状态并开始探测 ----
@@ -2880,8 +2915,7 @@ function _loadSubtitleForTrack(trackUrl, trackName, forceProbe) {
         // v2.8.0：目录索引的多个同名字幕全部进候选（默认取优先级最高的 1 个，面板内可随时切换）
         var subList = (it.subUrls && it.subUrls.length) ? it.subUrls : (it.subUrl ? [it.subUrl] : []);
         if (!subList.length) {
-            _subBarState = 'none';
-            _renderSubBarText();
+            _setSubStateNone();   // 【v2.9.15】无字幕收尾：面板标题/列表同步清空
             return;
         }
         cands = subList.slice();
@@ -2900,7 +2934,7 @@ function _loadSubtitleForTrack(trackUrl, trackName, forceProbe) {
     }
     _subBarState = 'loading';
     _renderSubBarText();
-    if (!cands.length) { _subBarState = 'none'; _renderSubBarText(); return; }
+    if (!cands.length) { _setSubStateNone(); return; }   // 【v2.9.15】无字幕收尾
     _probeNextSubtitle(cands, 0, _subAbortSeq);
 }
 
@@ -2908,8 +2942,7 @@ function _loadSubtitleForTrack(trackUrl, trackName, forceProbe) {
 function _probeNextSubtitle(cands, idx, seq) {
     if (seq !== _subAbortSeq) return;   // 已切歌，丢弃过期结果
     if (idx >= cands.length) {
-        _subBarState = 'none';
-        _renderSubBarText();
+        _setSubStateNone();   // 【v2.9.15】全部候选探测失败：面板同样要清干净
         return;
     }
     var url = cands[idx];
@@ -2996,6 +3029,10 @@ function switchSubTrackTo(url, keepSheet) {
         if (!keepSheet) closeSubSwitchSheet();
         return;
     }
+    // 【v2.9.15】竞态序号：本次切换起，此前在途的探测/刷新/切换请求全部作废
+    //（旧版慢请求回来会把切歌前/用户已放弃的字幕覆盖到新状态上）。
+    // 同步缓存分支也必须递增：内存秒切后，初始探测的在途请求同样不得再回写
+    var seq = ++_subAbortSeq;
     var cached = _subTextCache[url];
     if (cached) {
         _applySubtitle(url, cached);
@@ -3007,12 +3044,14 @@ function switchSubTrackTo(url, keepSheet) {
     _renderSubBarText();
     _fetchParseSub(url)
         .then(function(parsed) {
+            if (seq !== _subAbortSeq) return;   // 【v2.9.15】期间切歌/再切换：丢弃，不覆盖新状态
             _subTextCache[url] = parsed;
             _applySubtitle(url, parsed);
             showToast('已切换：' + nm);
             if (!keepSheet) closeSubSwitchSheet();
         })
         .catch(function() {
+            if (seq !== _subAbortSeq) return;   // 【v2.9.15】过期失败不提示不回写状态
             // 【v2.9.10】失败也前移 _trackSubIdx：旧版不动，下次按切换仍选中同一个
             // 失败候选，多候选里坏一个就永远卡死在它身上
             _trackSubIdx = _trackSubCandidates.indexOf(url);
@@ -3308,7 +3347,9 @@ function refreshCurrentSubtitle() {
     // ② 静默重扫播放曲目所在目录（字幕口径，不重绘浏览列表）
     _rescanSubIndexForTrack(trackUrl).then(function(dirFiles) {
         if (seqStart !== _subAbortSeq) { _subRefreshBusy = false; if (btn) btn.textContent = '🔄 刷新'; return; }
-        var freshCands = (dirFiles && dirFiles.length) ? _subUrlsFromDirFiles(dirFiles, trackUrl, trackName) : null;
+        // 【v2.9.15】空目录（files=[]）是合法扫描结果（字幕被全删）：旧版当失败
+        // 回退旧清单，删光的字幕永远清不掉。仅扫描失败/超时为 null
+        var freshCands = (dirFiles) ? _subUrlsFromDirFiles(dirFiles, trackUrl, trackName) : null;
         var cands;
         if (freshCands) {
             cands = freshCands;
@@ -3388,14 +3429,26 @@ function refreshCurrentSubtitle() {
 
 /* 【v2.9.14】静默重扫播放曲目所在目录的文件清单（仅字幕口径，不重绘浏览列表）：
    成功 → 返回 data.files（后续按最新清单算候选，新增/改名/删除即时生效）；
-   失败/超时 → null（退回旧清单刷新，不强求）。新发现/改名的字幕同时合并进
-   browseSubtitleMap：同目录其他曲目后续也能看见（删除由候选级 404 剔除兑底） */
+   失败/超时 → null（退回旧清单刷新，不强求）。
+   【v2.9.15】新发现/改名的字幕仅当重扫目录 = 当前浏览目录时才合并进
+   browseSubtitleMap（同目录其他曲目后续也能看见）；跨目录播放时不再
+   污染正在浏览目录的索引（删除由候选级 404 剔除兜底） */
 function _rescanSubIndexForTrack(trackUrl) {
     return new Promise(function(resolve) {
         try {
-            var dirUrl = String(trackUrl).slice(0, String(trackUrl).lastIndexOf('/') + 1);
+            var t = String(trackUrl || '');
+            var slash = t.lastIndexOf('/');
+            if (slash < 1) { resolve(null); return; }   // 非法 URL 防御
+            var dirUrl = t.slice(0, slash + 1);
             var prefix = _normPathPrefix(dirUrl);
-            if (!prefix) { resolve(null); return; }
+            // 【v2.9.15】空 prefix 完全合法（音频直接放在站点根目录）：与
+            // fetchDirectory(SITE_ROOT) 的编码口径一致（list?prefix=）。旧版
+            // !prefix 把根目录音频的刷新短路成 null，新增/改名字幕永远刷不出来
+            // 【v2.9.15】扫描结果只并入“正在浏览的同一目录”的字幕索引：播 A 目录的
+            // 歌、浏览 B 目录时点刷新，旧版会把 A 目录的字幕键混进 B 目录的
+            // browseSubtitleMap（B 目录同曲目被串配）
+            var _mergeBrowse = false;
+            try { _mergeBrowse = (prefix === _normPathPrefix(currentPath)); } catch(e2) {}
             var apiUrl = API_ROOT + '/_api/list?prefix=' + encodeURIComponent(prefix);
             var timer = setTimeout(function() { resolve(null); }, 6000);
             fetch(apiUrl).then(function(res) {
@@ -3404,7 +3457,7 @@ function _rescanSubIndexForTrack(trackUrl) {
             }).then(function(data) {
                 clearTimeout(timer);
                 var files = (data && data.files) || null;
-                if (files && files.length) {
+                if (files && files.length && _mergeBrowse) {
                     for (var s = 0; s < files.length; s++) {
                         var sf = files[s];
                         if (/^.+\.(lrc|srt|ass)$/i.test(sf.name || '')) {
@@ -3487,7 +3540,7 @@ function _syncSubAfterDirRefresh() {
         if (!_subEnabled) return;
         var url = _currentTrackOrigUrl || _latestPlayRequestUrl;
         if (!url) return;
-        var it = _findTrackItemByUrl(url);
+        var it = _findTrackItemByUrl(url, true);   // 【v2.9.15】严格限定“刚刷新的浏览目录”：playList 兑底会让跨目录播放误入
         if (!it || !it.dirIndexed) return;   // 正在播放的曲目不属于刚刷新的目录
         var newCands = (it.subUrls && it.subUrls.length) ? it.subUrls : [];
         newCands = _applySubDefaultOrder(newCands, it.name || '', url);   // 【v2.9.14】默认类型口径下判断"默认首选"是否变化
@@ -3793,10 +3846,18 @@ function _openSubPanel() {
     }
     var el = document.getElementById('subSheet');
     if (!el) return;
+    // 【v2.9.15】打开面板前按当前进度强制校准当前句：后台播放期间 timeupdate
+    // 被系统挂起时 _subActiveIdx 停在切出前的旧句子，面板首屏会高亮/定位到旧句
+    _updateSubTimeline(true);
     el.className = 'sub-sheet open';
     _renderSubSheetList();
     _renderSubLoopUI();
     _updateSubCtrlUI();   // v2.9.1：打开即同步播放状态与时间
+    // 【v2.9.15】面板刚 display 展开时 iOS 常吞掉首帧内的滚动定位：
+    // 下一帧再按已校准的 _subActiveIdx 强滚一次兑底
+    requestAnimationFrame(function() {
+        if (_isSubSheetOpen()) _highlightSubLine(true);
+    });
 }
 function closeSubSheet() {
     var el = document.getElementById('subSheet');
@@ -3865,11 +3926,25 @@ function _highlightSubLine(force) {
     if (force || now - _subUserScrollTs > 3000) {
         var cur = body.querySelector('.sub-line.active');
         if (cur) {
+            // 【v2.9.15】弃用 scrollIntoView：iOS Safari/PWA 的 position:fixed +
+            // -webkit-overflow-scrolling 容器里，切回前台瞬间（layout 刚恢复）或
+            // 面板刚展开时浏览器常把它静默吞掉（不抛异常进不了 catch），还可能
+            // 连带滚偏外层视图。改为按 getBoundingClientRect 直接算 #subBody
+            // 自身的 scrollTop，滚动位置完全自控
             try {
-                cur.scrollIntoView({ block: 'center', behavior: force ? 'auto' : 'smooth' });
-            } catch(e) {
-                try { body.scrollTop = cur.offsetTop - body.clientHeight / 2 + cur.offsetHeight / 2; } catch(e2) {}
-            }
+                var bRect = body.getBoundingClientRect();
+                var cRect = cur.getBoundingClientRect();
+                if (bRect.height > 0) {
+                    var targetTop = Math.max(0, body.scrollTop + (cRect.top - bRect.top) - (body.clientHeight - cRect.height) / 2);
+                    if (force) {
+                        body.scrollTop = targetTop;
+                    } else if (body.scrollTo) {
+                        body.scrollTo({ top: targetTop, behavior: 'smooth' });
+                    } else {
+                        body.scrollTop = targetTop;
+                    }
+                }
+            } catch(e) {}
         }
     }
 }
@@ -4304,8 +4379,14 @@ function _startLockKeepAlive() {
     _keepAliveStartTs = Date.now();
     try {
         var p = ka.play();
-        if (p && p.catch) p.catch(function() { /* 页面被挂起等场景启动失败：静默放弃 */ });
-    } catch(e) {}
+        if (p && p.catch) p.catch(function() {
+            // 【v2.9.15】启动失败必须回滚状态位：旧版 _keepAliveActive 残留 true，
+            // 而 pauseAsPlay 只看标志不查元素实际在播 —— 保活没起来时锁屏一点
+            // 就被误判成“想播放”转发 _lockPlay()，真暂停失效。回滚后该点击正常
+            // 走真暂停分支（双保险：pauseAsPlay 条件同时补了元素在播检查）
+            _keepAliveActive = false;
+        });
+    } catch(e) { _keepAliveActive = false; }
     clearTimeout(_lockKeepAliveTimer);
     _lockKeepAliveTimer = setTimeout(_stopLockKeepAlive, _LOCK_KEEPALIVE_MS);
     dbg('keepalive:start');
@@ -4333,6 +4414,7 @@ function setupMediaSession() {
             // 用户点击的真实意图只能是继续播放。>350ms 防抖：刚起保活瞬间补发
             // 的 pause 噪声不转发；阶梯在跑时保活必已停（step 0 停保活），不会误伤
             if (document.visibilityState === 'hidden' && audio.paused && _keepAliveActive &&
+                _lockKeepAliveAudio && !_lockKeepAliveAudio.paused &&
                 (Date.now() - _keepAliveStartTs > 350)) {
                 dbg('ms:pauseAsPlay');
                 return _lockPlay();
@@ -5073,6 +5155,20 @@ document.addEventListener('visibilitychange', function() {
                 }, 600);
             }
         }
+        // 【v2.9.15】切回前台强制同步字幕：后台期间 timeupdate 可能被系统挂起、
+        // 或 hidden 态下的 scrollIntoView 被浏览器静默吞掉 —— _subActiveIdx 已被
+        // 更新但滚动没生效，切回后下一次 timeupdate 又因 `idx === _subActiveIdx`
+        // 早退永不补滚，字幕条/面板停在切出前的旧句子。此处按当前进度强制重算
+        // + 面板开着时下一帧再强滚一次（iOS fixed 弹层刚恢复 layout 时首滚不可靠）
+        if (_trackSub) {
+            _updateSubTimeline(true);
+            if (_isSubSheetOpen()) {
+                _updateSubCtrlUI();
+                requestAnimationFrame(function() {
+                    if (_isSubSheetOpen()) _highlightSubLine(true);
+                });
+            }
+        }
     }
 });
 
@@ -5465,7 +5561,24 @@ function toggleQuickFav(track) {
             playlists[targets[i]] = playlists[targets[i]].filter(function(f) { return f.url !== track.url; });
         }
         showToast('已取消收藏');
-        savePlaylists(); updateFavHeart(); filterList();
+        savePlaylists(); updateFavHeart();
+        if (currentPath.indexOf('virtual:list:') === 0) {
+            // 收藏夹视图内移除：条目必须从列表消失，整表重绘
+            filterList();
+        } else {
+            // 【v2.9.15】普通目录原地只更新该行心形：旧版无脑 filterList() ->
+            // renderList() 会清空虚拟滚动列表、重置回前 80 条，已滚出去的内容
+            // 全部消失；已渲染行的心形也要保持与新 favUrlSet 一致
+            var rows = document.querySelectorAll('#fileList .list-item');
+            for (var r = 0; r < rows.length; r++) {
+                if (rows[r].getAttribute('data-url') !== track.url) continue;
+                var h = rows[r].querySelector('.item-fav-heart');
+                if (h) {
+                    h.textContent = '🤍';
+                    h.className = 'item-fav-heart';
+                }
+            }
+        }
     } else {
         openPlaylistModal(track);
     }
@@ -6042,12 +6155,12 @@ function _appendListItem(container, item, meta) {
     div.appendChild(info);
 
     if (item.isAudio) {
-        var cacheStatus = _cacheStatus[item.url] || '';
         var badge = document.createElement('span');
-        badge.className = _badgeClass(cacheStatus);
         badge.setAttribute('data-url', item.url);
-        badge.textContent = _badgeText(cacheStatus);
-        badge.style.display = cacheStatus ? '' : 'none';
+        // 【v2.9.15】直接走 _applyBadge：旧版 _badgeText(cacheStatus) 少传了 url
+        // 形参（url 位接到 status、status 位 undefined），error 态也没有
+        // “❌ 重试”点击行为，全靠 renderList 末尾 _refreshAllBadges() 再刷一遍补救
+        _applyBadge(badge, item.url);
         div.appendChild(badge);
 
         // 【修复A4】收藏心形改为 DOM 绑定 + 闭包传参，单引号文件名不再崩溃
