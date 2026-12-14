@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>英语精听播放器 v2.9.13</title>
+    <title>英语精听播放器 v2.9.14</title>
     <!-- 【v2.7.0】预连接 API 与 CDN 域名（须与下方 APP_CONFIG 保持同步），冷启动不再抢握手 -->
     <link rel="preconnect" href="https://res.evanyin.dpdns.org" crossorigin>
     <link rel="preconnect" href="https://cdn.evanyin.dpdns.org" crossorigin>
@@ -1331,7 +1331,7 @@
                 <span>💾</span><span>空间</span>
             </button>
         </div>
-        <div class="version-tag">Build v2.9.13</div>
+        <div class="version-tag">Build v2.9.14</div>
     </div>
 </div>
 
@@ -1390,10 +1390,23 @@
     </div>
     <div class="sub-foot">
         <button class="sub-foot-btn" id="subLoopFootBtn" onclick="cycleSubLoop()">🔁 循环：关</button>
-        <button class="sub-foot-btn" id="subSwitchBtn" onclick="switchSubTrack(1)" style="display:none">🔀 字幕</button>
+        <button class="sub-foot-btn" id="subSwitchBtn" onclick="openSubSwitchSheet()" style="display:none">🔀 字幕</button>
         <button class="sub-foot-btn" id="subRefreshBtn" onclick="refreshCurrentSubtitle()">🔄 刷新</button>
         <button class="sub-foot-btn" onclick="toggleSubBarUI()">隐藏字幕条</button>
     </div>
+</div>
+
+<!-- 【v2.9.14】字幕选择器：当前曲目全部同名字幕点选切换 + 默认字幕类型设置（复用底部弹层样式） -->
+<div class="backup-sheet-overlay" id="subSwitchOverlay" onclick="closeSubSwitchSheet()" style="z-index:4200"></div>
+<div class="backup-sheet" id="subSwitchSheet" style="z-index:4201">
+    <div class="bs-handle"></div>
+    <div class="bs-title">切换字幕</div>
+    <div class="bs-sub" id="subSwitchInfo">点选要在字幕条与面板显示的字幕</div>
+    <div id="subSwitchList"></div>
+    <div class="bs-title" style="font-size:15px;padding-bottom:6px">默认字幕类型</div>
+    <div class="bs-sub" style="padding-bottom:6px">新曲目自动选用；曲目没有该类型时按同名原文优先</div>
+    <div id="subDefaultList"></div>
+    <div class="bs-cancel" onclick="closeSubSwitchSheet()">关闭</div>
 </div>
 
 <div class="backup-sheet-overlay" id="backupOverlay" onclick="closeBackupSheet()"></div>
@@ -1515,7 +1528,7 @@ var APP_CONFIG = {
     PROGRAMME_EPOCH: '2026-03-09',                      // 开营日期（周数计算基准）
     SEEK_STEPS:      [3, 5, 10, 15],                    // 精听快退/快进步长（长按切换）
     SHADOW_PAUSES:   [0, 1, 2, 3, 5],                   // 跟读停顿秒数（0=关闭）
-    VERSION:         'v2.9.13'
+    VERSION:         'v2.9.14'
 };
 var API_ROOT = APP_CONFIG.API_ROOT;
 var SITE_ROOT = APP_CONFIG.SITE_ROOT;
@@ -1569,6 +1582,10 @@ var _subLoopCount      = 0;     // 当前句已播遍数
 var _subShadowWaiting  = false; // 单句循环跟读停顿中
 var _subAbortSeq       = 0;     // 探测异步竞态序号（快速切歌时丢弃过期结果）
 var _subUserScrollTs   = 0;     // 用户手动滚动字幕面板的时间戳（3 秒内不自动滚动）
+// ===== v2.9.14 默认字幕类型 =====
+var _subDefaultType    = 'auto';// 'auto'=同名原文优先 | 'exact'=无后缀原文 | 任意标签（eng/chs/engchs/双语…）：候选排序时命中的标签提到最前
+try { var _sdtInit = localStorage.getItem('sub_default_type_v1'); if (_sdtInit) _subDefaultType = String(_sdtInit); } catch(e) {}
+var _trackSubCandBase  = '';     // 当前曲目主名（无扩展名）：字幕类型标签提取基准（_loadSubtitleForTrack 赋值）
 
 var dirStack           = [];    // 目录导航历史栈（返回上一级优先弹栈）
 var _suppressDirStackPush = false;
@@ -2845,6 +2862,7 @@ function _loadSubtitleForTrack(trackUrl, trackName, forceProbe) {
     _subLoopCount = 0;
     _trackSubCandidates = [];   // v2.8.0：切歌清空候选（下方按目录索引重新收集）
     _trackSubIdx = -1;
+    _trackSubCandBase = _subTagBaseOf(trackName, trackUrl);   // 【v2.9.14】字幕类型标签提取基准
     _updateSubSwitchUI();
     _clearSubShadowTimer();   // 【v2.7.0·P2-4.1】切歌清掉待执行的跟读停顿
     if (!_subEnabled) {
@@ -2870,6 +2888,7 @@ function _loadSubtitleForTrack(trackUrl, trackName, forceProbe) {
     } else {
         cands = _subtitleCandidates(trackUrl, trackName);
     }
+    cands = _applySubDefaultOrder(cands, trackName, trackUrl);   // 【v2.9.14】"默认字幕类型"命中的候选提到最前
     _trackSubCandidates = cands.slice();   // v2.8.0：记录全部候选（切换字幕用）
     _trackSubIdx = -1;
     // 内存缓存快速路径：上一首播过的字幕直接复用
@@ -2933,18 +2952,25 @@ function _applySubtitle(url, parsed) {
         tt.textContent = nm + ' · ' + parsed.cues.length + ' 句' + multi;
     }
     _updateSubSwitchUI();
+    var _ssEl = document.getElementById('subSwitchSheet');   // 【v2.9.14】选择器开着：✓/序号重刷（setSubDefaultType 异步切换落地后保持同步）
+    if (_ssEl && _ssEl.className.indexOf('open') > -1) _renderSubSwitchSheet();
     if (_isSubSheetOpen()) _renderSubSheetList();
     _updateSubTimeline(true);
 }
 
 // v2.8.0：字幕面板"切换字幕"按钮（多候选时才显示）
 // 【v2.9.6】emoji 改为 🔀：与新增的"🔄 刷新"按钮区分
+// 【v2.9.14】①有字幕即可见（≥1，入口直达选择器，不再只在多候选时出现）；
+//           ②文案带类型标签（原文 / eng / chs / engchs …），不再只有盲序号
 function _updateSubSwitchUI() {
     var b = document.getElementById('subSwitchBtn');
     if (!b) return;
-    if (_trackSubCandidates.length > 1 && _subBarState === 'ok') {
+    if (_trackSubCandidates.length >= 1 && _subBarState === 'ok') {
         b.style.display = '';
-        b.textContent = '🔀 ' + (_trackSubIdx + 1) + '/' + _trackSubCandidates.length;
+        var cur = (_trackSubIdx >= 0 && _trackSubCandidates[_trackSubIdx]) ? _trackSubCandidates[_trackSubIdx] : _trackSubCandidates[0];
+        var tag = _subTagForUrl(cur, _trackSubCandBase) || '原文';
+        if (tag.length > 8) tag = tag.slice(0, 8) + '…';
+        b.textContent = '🔀 ' + tag + (_trackSubCandidates.length > 1 ? (' ' + (_trackSubIdx < 0 ? 1 : _trackSubIdx + 1) + '/' + _trackSubCandidates.length) : '');
     } else {
         b.style.display = 'none';
     }
@@ -2955,37 +2981,191 @@ function switchSubTrack(delta) {
     if (!_trackSubCandidates.length) return;
     if (_trackSubCandidates.length < 2) { showToast('该曲目只找到 1 个字幕文件'); return; }
     var ni = ((_trackSubIdx < 0 ? 0 : _trackSubIdx) + (delta || 1) + _trackSubCandidates.length) % _trackSubCandidates.length;
-    var url = _trackSubCandidates[ni];
+    switchSubTrackTo(_trackSubCandidates[ni]);
+}
+
+// 【v2.9.14】按 URL 直达切换（字幕选择器点选用）：内存缓存命中秒切，未缓存走网络；
+// 失败保持现有字幕不清空，但前移 _trackSubIdx（下轮循环不再卡死在坏候选上）。
+// keepSheet=true：切换完成后不关闭选择器（setSubDefaultType 内部重选用；点行切换默认关闭）
+function switchSubTrackTo(url, keepSheet) {
+    if (!url) return;
     var nm = '';
     try { nm = decodeURIComponent(url.split('/').pop() || ''); } catch(e) { nm = url.split('/').pop() || ''; }
+    if (_trackSub && _subBarState === 'ok' && _subKey(_trackSub.url) === _subKey(url)) {
+        showToast('当前正是：' + nm);
+        if (!keepSheet) closeSubSwitchSheet();
+        return;
+    }
     var cached = _subTextCache[url];
     if (cached) {
         _applySubtitle(url, cached);
         showToast('已切换：' + nm);
+        if (!keepSheet) closeSubSwitchSheet();
         return;
     }
     _subBarState = 'loading';
     _renderSubBarText();
-    fetch(_toNetworkUrl(url), { mode: 'cors', credentials: 'omit' })
-        .then(function(res) {
-            if (!res.ok) return Promise.reject(new Error('HTTP ' + res.status));
-            return res.arrayBuffer();
-        })
-        .then(function(buf) {
-            var parsed = _parseSubtitle(_decodeSubBuffer(buf));
-            if (!parsed || !parsed.cues.length) return Promise.reject(new Error('parse fail'));
+    _fetchParseSub(url)
+        .then(function(parsed) {
             _subTextCache[url] = parsed;
             _applySubtitle(url, parsed);
             showToast('已切换：' + nm);
+            if (!keepSheet) closeSubSwitchSheet();
         })
         .catch(function() {
             // 【v2.9.10】失败也前移 _trackSubIdx：旧版不动，下次按切换仍选中同一个
             // 失败候选，多候选里坏一个就永远卡死在它身上
-            _trackSubIdx = ni;
+            _trackSubIdx = _trackSubCandidates.indexOf(url);
             if (_trackSub) { _subBarState = 'ok'; _renderSubBarText(); }
             _updateSubSwitchUI();   // 【v2.9.11】切换按钮序号同步：旧版漏掉，按钮仍显示旧序号
             showToast('该字幕加载失败：' + nm);
         });
+}
+
+// 【v2.9.14】字幕拉取+解码+解析统一入口（切换 / 强制刷新共用）：
+// forceReload → fetch({cache:'reload'})，SW 会绕过本地缓存直连服务器并覆写 IDB；
+// SW 网络不可用回退缓存时带 X-Sub-Cache:fallback 头，据此 reject 由上层提示
+function _fetchParseSub(url, forceReload) {
+    var init = { mode: 'cors', credentials: 'omit' };
+    if (forceReload) init.cache = 'reload';
+    return fetch(_toNetworkUrl(url), init)
+        .then(function(res) {
+            if (!res.ok) return Promise.reject(new Error('HTTP ' + res.status));
+            if (forceReload && res.headers && res.headers.get('X-Sub-Cache') === 'fallback') {
+                return Promise.reject(new Error('offline-fallback'));
+            }
+            var len = parseInt(res.headers.get('Content-Length') || '0', 10);
+            if (len > 524288) return Promise.reject(new Error('too large'));   // >512KB 不当作字幕
+            return res.arrayBuffer();
+        })
+        .then(function(buf) {
+            if (buf.byteLength > 524288) return Promise.reject(new Error('too large'));
+            _noteSubSize(url, buf.byteLength);
+            var parsed = _parseSubtitle(_decodeSubBuffer(buf));
+            if (!parsed || !parsed.cues.length) return Promise.reject(new Error('parse fail'));
+            return parsed;
+        });
+}
+
+/* 【v2.9.14】字幕选择器（底部弹层）：
+   · 上半区：当前曲目全部同名字幕（含 .eng / .chs / .engchs / 自定义后缀变体），
+     点选直达切换（替代旧版只能盲循环的 🔀 按钮）
+   · 下半区：默认字幕类型设置 —— 自动 / 原文（无后缀）/ 各变体标签，
+     持久化到 localStorage(sub_default_type_v1)，新曲目自动选用 */
+function openSubSwitchSheet() {
+    var el = document.getElementById('subSwitchSheet');
+    if (!el) return;
+    if (!_trackSubCandidates.length) { showToast('当前曲目暂无字幕文件'); return; }
+    _renderSubSwitchSheet();
+    var ov = document.getElementById('subSwitchOverlay');
+    if (ov) ov.classList.add('open');
+    el.classList.add('open');
+}
+function closeSubSwitchSheet() {
+    var el = document.getElementById('subSwitchSheet');
+    if (!el) return;
+    el.classList.remove('open');
+    var ov = document.getElementById('subSwitchOverlay');
+    if (ov) ov.classList.remove('open');
+}
+function _renderSubSwitchSheet() {
+    var list = document.getElementById('subSwitchList');
+    var dlist = document.getElementById('subDefaultList');
+    var info = document.getElementById('subSwitchInfo');
+    if (!list || !dlist) return;
+    list.innerHTML = '';
+    dlist.innerHTML = '';
+    if (info) {
+        var tn = (currentTrackIndex >= 0 && playList[currentTrackIndex]) ? playList[currentTrackIndex].name : '';
+        info.textContent = (tn ? ('曲目：' + tn + ' · ') : '') + '共 ' + _trackSubCandidates.length + ' 个字幕文件';
+    }
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < _trackSubCandidates.length; i++) {
+        (function(idx) {
+            var u = _trackSubCandidates[idx];
+            var nm = '';
+            try { nm = decodeURIComponent(u.split('/').pop() || ''); } catch(e) { nm = u.split('/').pop() || ''; }
+            var tag = _subTagForUrl(u, _trackSubCandBase);
+            var active = !!(_trackSub && _subKey(_trackSub.url) === _subKey(u));
+            var row = document.createElement('div');
+            row.className = 'bs-row';
+            var mark = document.createElement('span');
+            mark.className = 'bs-row-icon';
+            mark.textContent = active ? '✓' : '·';
+            row.appendChild(mark);
+            var box = document.createElement('div');
+            var l1 = document.createElement('div');
+            l1.textContent = tag ? ('类型：' + tag) : '原文（无后缀）';
+            var l2 = document.createElement('div');
+            l2.className = 'bs-row-sub';
+            l2.textContent = nm;
+            box.appendChild(l1);
+            box.appendChild(l2);
+            row.appendChild(box);
+            row.onclick = function() { switchSubTrackTo(u); };
+            frag.appendChild(row);
+        })(i);
+    }
+    list.appendChild(frag);
+    // ---- 默认字幕类型选项：自动 / 原文（无后缀）/ 当前曲目出现的全部标签 ----
+    var tags = [];
+    for (var t = 0; t < _trackSubCandidates.length; t++) {
+        var tg = _subTagForUrl(_trackSubCandidates[t], _trackSubCandBase);
+        if (tags.indexOf(tg) < 0) tags.push(tg);
+    }
+    var dfrag = document.createDocumentFragment();
+    var mkRow = function(key, label, sub) {
+        var r = document.createElement('div');
+        r.className = 'bs-row';
+        var m = document.createElement('span');
+        m.className = 'bs-row-icon';
+        m.textContent = (_subDefaultType === key) ? '✓' : '○';
+        r.appendChild(m);
+        var bx = document.createElement('div');
+        var a1 = document.createElement('div');
+        a1.textContent = label;
+        var a2 = document.createElement('div');
+        a2.className = 'bs-row-sub';
+        a2.textContent = sub;
+        bx.appendChild(a1);
+        bx.appendChild(a2);
+        r.appendChild(bx);
+        r.onclick = function() { setSubDefaultType(key); };
+        dfrag.appendChild(r);
+    };
+    mkRow('auto',  '自动', '同名无后缀原文优先，其次按类型名排序');
+    mkRow('exact', '原文（无后缀）', '主文件名.srt / .lrc / .ass');
+    for (var k = 0; k < tags.length; k++) {
+        if (tags[k] === '') continue;   // 无后缀已由"原文"档覆盖
+        mkRow(tags[k], '类型：' + tags[k], '主文件名.' + tags[k] + '.srt 等同标签文件');
+    }
+    dlist.appendChild(dfrag);
+}
+// 【v2.9.14】设置默认字幕类型（选择器下半区）：持久化 + 切换列表按新默认重排；
+// 当前曲目仍停在"默认档"时立即重选，用户已手动循环切换过则尊重当前选择（只影响后续新曲目）
+function setSubDefaultType(t) {
+    var v = String(t || 'auto');
+    if (v !== 'auto' && v !== 'exact') v = v.toLowerCase();
+    _subDefaultType = v;
+    try { localStorage.setItem('sub_default_type_v1', v); } catch(e) {}
+    var tu = _currentTrackOrigUrl || _latestPlayRequestUrl;
+    if (tu && _subEnabled) {
+        var tn = (currentTrackIndex >= 0 && playList[currentTrackIndex]) ? playList[currentTrackIndex].name : '';
+        var it = _findTrackItemByUrl(tu);
+        var cands = (it && it.dirIndexed && it.subUrls && it.subUrls.length) ? it.subUrls.slice() : _subtitleCandidates(tu, tn);
+        cands = _applySubDefaultOrder(cands, tn, tu);
+        if (cands.length) {
+            var wasOnDefault = (_trackSubIdx <= 0);   // 重排前：用户是否停在"默认档"上
+            _trackSubCandidates = cands.slice();      // 切换列表同步按新默认重排
+            if (_trackSub) _trackSubIdx = _trackSubCandidates.indexOf(_trackSub.url);
+            // 停在默认档 → 立即按新默认重选（不关闭选择器，✓ 标记随 _applySubtitle 自动重刷）；
+            // 已手动循环切换过则尊重当前选择
+            if (wasOnDefault && (!_trackSub || _subKey(cands[0]) !== _subKey(_trackSub.url))) switchSubTrackTo(cands[0], true);
+        }
+    }
+    _renderSubSwitchSheet();
+    _updateSubSwitchUI();
+    showToast('默认字幕类型：' + (v === 'auto' ? '自动' : (v === 'exact' ? '原文（无后缀）' : v)));
 }
 
 // ---- 字幕大小记账（进 idb_size_map_v1，空间管理/删除联动用） ----
@@ -3008,6 +3188,7 @@ function _prefetchSubtitle(audioUrl) {
     } else {
         cands = _subtitleCandidates(audioUrl, '');
     }
+    cands = _applySubDefaultOrder(cands, it ? (it.name || '') : '', audioUrl);   // 【v2.9.14】默认类型命中者优先预取/挂载
     if (!cands.length) return;
     var tryOne = function(i) {
         if (i >= cands.length) return;
@@ -3104,61 +3285,177 @@ function _reloadCurrentSubtitle(showTip) {
         .catch(function() {});   // 热更新失败静默（当前字幕继续用）
 }
 
-/* 【v2.9.6】字幕面板手动"🔄 刷新"：
-   在线时带 cache:'reload' 强制从服务器拉最新（SW 强制刷新放行并覆写缓存）；
-   与当前内容逐句比对：相同提示"已是最新"，不同则热更新；离线或失败时
-   保留现有缓存字幕不清空。SW 网络不可用回退缓存时带 X-Sub-Cache 头，据此提示 */
+/* 【v2.9.14】"🔄 刷新"升级为一键全量更新（字幕在服务器端被替换/增删后）：
+   ① 清空全部字幕内存缓存（当前候选不再吃旧解析；其他曲目下次播放必走网络/SW 最新缓存）
+   ② 静默重扫播放曲目所在目录的文件清单（不重绘浏览列表）→ 新增/改名/删除的字幕立即可见
+   ③ 当前曲目【全部】候选带 cache:'reload' 重新拉取（切换字幕即刻用新内容，SW 的 IDB 缓存同步覆写）
+   ④ 正在使用的字幕内容有变化 → 无缝热替换（保持当前句高亮与循环状态）；
+     服务器已删除的候选从切换列表剔除
+   离线/网络不可用：保留现有字幕不清空，轻提示。 */
 var _subRefreshBusy = false;
 function refreshCurrentSubtitle() {
     if (_subRefreshBusy) return;
-    if (!_trackSub || !_trackSub.url) { showToast('当前曲目暂无字幕'); return; }
-    if (navigator.onLine === false)   { showToast('📶 当前离线，字幕为本地缓存'); return; }
+    if (navigator.onLine === false) { showToast('📶 当前离线，字幕为本地缓存'); return; }
+    var trackUrl = _currentTrackOrigUrl || _latestPlayRequestUrl;
+    if (!trackUrl) { showToast('请先播放音频'); return; }
+    var trackName = (currentTrackIndex >= 0 && playList[currentTrackIndex]) ? playList[currentTrackIndex].name : '';
     _subRefreshBusy = true;
-    var url = _trackSub.url;
-    var k = _subKey(url);
-    var oldCues = _trackSub.cues;
     var btn = document.getElementById('subRefreshBtn');
     if (btn) btn.textContent = '⏳ 刷新中';
-    // 清当前曲目候选字幕的内存缓存（确保后续切换字幕不再吃到旧解析结果）
-    for (var i = 0; i < _trackSubCandidates.length; i++) delete _subTextCache[_trackSubCandidates[i]];
-    delete _subTextCache[url];
-    fetch(_toNetworkUrl(url), { mode: 'cors', credentials: 'omit', cache: 'reload' })
-        .then(function(res) {
-            if (!res.ok) return Promise.reject(new Error('HTTP ' + res.status));
-            if (res.headers && res.headers.get('X-Sub-Cache') === 'fallback') {
-                return Promise.reject(new Error('offline-fallback'));   // SW 网络不可用，返回的是本地缓存
-            }
-            return res.arrayBuffer();
-        })
-        .then(function(buf) {
-            if (buf.byteLength > 524288) return Promise.reject(new Error('too large'));
-            _noteSubSize(url, buf.byteLength);
-            var parsed = _parseSubtitle(_decodeSubBuffer(buf));
-            if (!parsed || !parsed.cues.length) return Promise.reject(new Error('parse fail'));
-            return parsed;
-        })
-        .then(function(parsed) {
-            _subRefreshBusy = false;
-            if (btn) btn.textContent = '🔄 刷新';
-            _subTextCache[url] = parsed;
-            if (!_trackSub || _subKey(_trackSub.url) !== k) { showToast('字幕已更新'); return; }   // 期间已切歌/切字幕
-            if (_cuesEqual(oldCues, parsed.cues)) {
-                showToast('字幕已是最新');   // 服务器内容与当前一致
-                return;
-            }
-            if (_cuesEqual(_trackSub.cues, parsed.cues)) return;   // 【v2.9.6】SW 落盘广播链已抢先热更：不重复替换/提示
-            _hotSwapSubtitle(url, parsed);
-            showToast('字幕已更新');
-        })
-        .catch(function(err) {
-            _subRefreshBusy = false;
-            if (btn) btn.textContent = '🔄 刷新';
-            if (err && err.message === 'offline-fallback') {
-                showToast('📶 网络不可用，已保留本地缓存字幕');
-            } else {
-                showToast('刷新失败，已保留现有字幕');   // 失败不清空：当前字幕继续可用
-            }
+    var seqStart = _subAbortSeq;   // 刷新期间切歌：整链作废，不再回写
+    // ① 全清内存缓存（"一次更新"口径：当前候选 + 其他曲目全部作废，后续一律拉新）
+    _subTextCache = {};
+    // ② 静默重扫播放曲目所在目录（字幕口径，不重绘浏览列表）
+    _rescanSubIndexForTrack(trackUrl).then(function(dirFiles) {
+        if (seqStart !== _subAbortSeq) { _subRefreshBusy = false; if (btn) btn.textContent = '🔄 刷新'; return; }
+        var freshCands = (dirFiles && dirFiles.length) ? _subUrlsFromDirFiles(dirFiles, trackUrl, trackName) : null;
+        var cands;
+        if (freshCands) {
+            cands = freshCands;
+        } else {
+            var it0 = _findTrackItemByUrl(trackUrl);
+            cands = (it0 && it0.dirIndexed && it0.subUrls && it0.subUrls.length) ? it0.subUrls.slice()
+                  : _subtitleCandidates(trackUrl, trackName);
+        }
+        cands = _applySubDefaultOrder(cands, trackName, trackUrl);
+        var prevList = _trackSubCandidates.slice();
+        _trackSubCandidates = cands.slice();   // 新清单先落位：热替换里的 indexOf 才能对上
+        _trackSubCandBase = _subTagBaseOf(trackName, trackUrl);
+        var okList = [], badList = [];
+        var changedActive = false;
+        var chain = Promise.resolve();
+        // ③ 全候选依次强制刷新（cache:'reload'：SW 绕过本地缓存直连服务器并覆写 IDB）
+        cands.forEach(function(u) {
+            chain = chain.then(function() {
+                if (seqStart !== _subAbortSeq) return;
+                return _fetchParseSub(u, true).then(function(parsed) {
+                    _subTextCache[u] = parsed;
+                    okList.push(u);
+                    // ④ 正在用的字幕内容有变化 → 无缝热替换
+                    if (_trackSub && _subKey(_trackSub.url) === _subKey(u) && !_cuesEqual(_trackSub.cues, parsed.cues)) {
+                        _hotSwapSubtitle(u, parsed);
+                        changedActive = true;
+                    }
+                }).catch(function() { badList.push(u); });
+            });
         });
+        chain.then(function() {
+            if (seqStart !== _subAbortSeq) { _subRefreshBusy = false; if (btn) btn.textContent = '🔄 刷新'; return; }
+            _subRefreshBusy = false;
+            if (btn) btn.textContent = '🔄 刷新';
+            // 服务器上已删除的候选从切换列表剔除；正在用的字幕被删只提示（现有内容继续显示）
+            if (badList.length) {
+                var alive = [];
+                for (var ai = 0; ai < _trackSubCandidates.length; ai++) {
+                    if (badList.indexOf(_trackSubCandidates[ai]) < 0) alive.push(_trackSubCandidates[ai]);
+                }
+                _trackSubCandidates = alive;
+            }
+            if (_trackSub) _trackSubIdx = _trackSubCandidates.indexOf(_trackSub.url);
+            // 目录条目同步新清单（后续切回该曲目直接用，不再含已删文件）
+            var it2 = _findTrackItemByUrl(trackUrl);
+            if (it2 && _trackSubCandidates.length) { it2.subUrls = _trackSubCandidates.slice(); it2.subUrl = _trackSubCandidates[0] || null; }
+            // 此前无字幕 & 重扫发现了字幕 → 直接挂上首选
+            var newlyFound = 0;
+            for (var ni = 0; ni < okList.length; ni++) { if (prevList.indexOf(okList[ni]) < 0) newlyFound++; }
+            if (!_trackSub && okList.length && _subEnabled) {
+                _applySubtitle(okList[0], _subTextCache[okList[0]]);
+            }
+            _updateSubSwitchUI();
+            if (_isSubSheetOpen()) _renderSubSheetList();
+            var _hasUrlIn = function(list, u) {
+                for (var hi = 0; hi < list.length; hi++) { if (_subKey(list[hi]) === _subKey(u)) return true; }
+                return false;
+            };
+            var activeBad = false;
+            if (_trackSub && badList.length) {
+                for (var bi = 0; bi < badList.length; bi++) {
+                    if (_subKey(badList[bi]) === _subKey(_trackSub.url)) { activeBad = true; break; }
+                }
+            }
+            // 重扫后正在用的字幕从目录里消失（已删/改名）：保留显示内容，但如实提示
+            var activeGone = !!(_trackSub && _hasUrlIn(prevList, _trackSub.url) && !_hasUrlIn(_trackSubCandidates, _trackSub.url));
+            if (!cands.length) showToast('当前曲目暂无字幕文件');
+            else if (!okList.length) showToast(_trackSub ? '字幕刷新失败，已保留现有字幕' : '未发现可用字幕文件');
+            else if (changedActive) showToast('字幕已更新');
+            else if (!_trackSub) showToast('已发现 ' + okList.length + ' 个字幕文件');
+            else if (newlyFound > 0) showToast('已新增 ' + newlyFound + ' 个字幕文件' + ((activeBad || activeGone) ? '；当前字幕已在服务器删除' : ''));
+            else if (activeBad || activeGone) showToast('当前字幕已在服务器删除（已移出切换列表，显示内容继续可用）');
+            else showToast('字幕已是最新');
+        });
+    });
+}
+
+/* 【v2.9.14】静默重扫播放曲目所在目录的文件清单（仅字幕口径，不重绘浏览列表）：
+   成功 → 返回 data.files（后续按最新清单算候选，新增/改名/删除即时生效）；
+   失败/超时 → null（退回旧清单刷新，不强求）。新发现/改名的字幕同时合并进
+   browseSubtitleMap：同目录其他曲目后续也能看见（删除由候选级 404 剔除兑底） */
+function _rescanSubIndexForTrack(trackUrl) {
+    return new Promise(function(resolve) {
+        try {
+            var dirUrl = String(trackUrl).slice(0, String(trackUrl).lastIndexOf('/') + 1);
+            var prefix = _normPathPrefix(dirUrl);
+            if (!prefix) { resolve(null); return; }
+            var apiUrl = API_ROOT + '/_api/list?prefix=' + encodeURIComponent(prefix);
+            var timer = setTimeout(function() { resolve(null); }, 6000);
+            fetch(apiUrl).then(function(res) {
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                return res.json();
+            }).then(function(data) {
+                clearTimeout(timer);
+                var files = (data && data.files) || null;
+                if (files && files.length) {
+                    for (var s = 0; s < files.length; s++) {
+                        var sf = files[s];
+                        if (/^.+\.(lrc|srt|ass)$/i.test(sf.name || '')) {
+                            var subUrl = SITE_ROOT.replace(/\/$/, '') + '/' + _safeDecodePath(sf.key || '').replace(/^\//, '');
+                            var subExt = ((sf.name || '').split('.').pop() || '').toLowerCase();
+                            var subBase = (sf.name || '').replace(/\.[^.]+$/, '');
+                            _pushSubIndex(subBase, subUrl, subExt);
+                            _pushSubIndex(subBase.toLowerCase(), subUrl, subExt);
+                        }
+                    }
+                }
+                resolve(files);
+            }).catch(function() { clearTimeout(timer); resolve(null); });
+        } catch(e) { resolve(null); }
+    });
+}
+
+/* 【v2.9.14】从目录文件清单直接算某曲目全部同名字幕 URL（含任意后缀变体）：
+   重扫后的"新增 / 改名 / 删除"即时生效 —— 旧 browseSubtitleMap 里已删文件的幽灵键不再掺进来 */
+function _subUrlsFromDirFiles(files, trackUrl, trackName) {
+    var out = [];
+    try {
+        var base = _subTagBaseOf(trackName, trackUrl);
+        if (!base) return out;
+        var low = base.toLowerCase();
+        var root = SITE_ROOT.replace(/\/$/, '') + '/';
+        var exact = [], variant = [];
+        for (var i = 0; i < files.length; i++) {
+            var nm = files[i] && files[i].name;
+            if (!nm || !/^.+\.(lrc|srt|ass)$/i.test(nm)) continue;
+            var stemL = nm.replace(/\.[^.]+$/, '').toLowerCase();
+            var fullUrl = root + _safeDecodePath(files[i].key || '').replace(/^\//, '');
+            var ext = (nm.split('.').pop() || '').toLowerCase();
+            if (stemL === low) { exact.push({ url: fullUrl, ext: ext }); continue; }
+            if (_subVarTagOfKey(stemL, low)) variant.push({ url: fullUrl, ext: ext });
+        }
+        exact.sort(_subByPrio);
+        variant.sort(function(a, b) {
+            var d = _subByPrio(a, b);
+            if (d) return d;
+            var ta = _subTagForUrl(a.url, base), tb = _subTagForUrl(b.url, base);
+            if (ta !== tb) return ta < tb ? -1 : 1;
+            return a.url.length - b.url.length;
+        });
+        var seen = {};
+        var all = exact.concat(variant);
+        for (var k = 0; k < all.length; k++) {
+            if (!seen[all[k].url]) { seen[all[k].url] = 1; out.push(all[k].url); }
+        }
+    } catch(e) {}
+    return out;
 }
 
 /* 【v2.9.6】批量缓存时对"已缓存跳过"的曲目逐个静默校验同名字幕（限流队列）：
@@ -3193,6 +3490,7 @@ function _syncSubAfterDirRefresh() {
         var it = _findTrackItemByUrl(url);
         if (!it || !it.dirIndexed) return;   // 正在播放的曲目不属于刚刷新的目录
         var newCands = (it.subUrls && it.subUrls.length) ? it.subUrls : [];
+        newCands = _applySubDefaultOrder(newCands, it.name || '', url);   // 【v2.9.14】默认类型口径下判断"默认首选"是否变化
         // 情形1：此前无字幕，目录里后补了字幕 → 重新匹配加载
         if (!_trackSub && (_subBarState === 'none' || _subBarState === 'loading')) {
             if (newCands.length) {
@@ -3214,6 +3512,21 @@ function _syncSubAfterDirRefresh() {
 // v2.9.0 重写：不再按"猜词候选"删（目录索引不在场时会漏 .zh / .en 等语言后缀变体），
 // 改为扫描 subtitles store 全部 Key：同目录 + 文件主名相同（或主名 + 语言后缀，
 // 如 track.zh.srt / track.en.srt）即视为该音频的字幕，一并删除并同步失效 SW 缓存
+// 【v2.9.14】判定抽取为纯函数 _isSiblingSubKey，口径与 _matchSubUrlsForBase 的
+// "任意后缀变体"对齐：engchs / 自定义标签一并删，不再残留幽灵缓存
+function _isSiblingSubKey(key, audioUrl) {
+    var dec = function(s) { try { return decodeURIComponent(s); } catch(e) { return s; } };
+    key = String(key);
+    var au = String(audioUrl || '');
+    if (dec(key.slice(0, key.lastIndexOf('/') + 1)) !== dec(au.slice(0, au.lastIndexOf('/') + 1))) return false;   // 仅同目录（解码后比较）
+    var fn = dec(key.split('/').pop() || '');
+    var ext = (fn.indexOf('.') > -1 ? fn.split('.').pop() : '').toLowerCase();
+    if (SUBTITLE_EXTS.indexOf(ext) < 0) return false;                   // 必须是字幕扩展名
+    var baseLo = dec(au.split('/').pop() || '').replace(/\.[^.]+$/, '').toLowerCase();
+    var stem = fn.replace(/\.[^.]+$/, '').toLowerCase();
+    if (stem === baseLo) return true;
+    return !!_subVarTagOfKey(stem, baseLo);   // 主名 + 一个分隔符 + 任意非空标签
+}
 function _deleteSiblingSubtitles(audioUrl, cb) {
     _openIDB(function(db) {
         if (!db || !db.objectStoreNames || !db.objectStoreNames.contains(IDB_SUB_STORE)) { if (cb) cb(0); return; }
@@ -3222,29 +3535,9 @@ function _deleteSiblingSubtitles(audioUrl, cb) {
         var baseLo = aFn.replace(/\.[^.]+$/, '').toLowerCase();
         // 【v2.9.1】目录统一解码后比较：旧版拿原始编码串比，audioUrl 含编码字符时永远匹配不上
         var dir = dec(String(audioUrl).slice(0, String(audioUrl).lastIndexOf('/') + 1));
-        // 【v2.9.5】与 _matchSubUrlsForBase / _SUB_LANG_SUFFIXES 的匹配口径对齐：
-        // `.`/`_`/`-`/空格 分隔 + 双语/中英/zh-en 等后缀 —— track_zh.srt、track.双语.srt
-        // 这类已缓存字幕在删音频时不再漏删（旧版只认 `.` 分隔和窄 LANGS）
-        var LANGS = ',zh,cn,chs,cht,sc,tc,en,eng,us,uk,en-us,en-gb,zh-cn,zh-tw,zh-hk,zh-hans,zh-hant,'
-                  + 'zh-en,zhcn,zh_cn,zhen,zh_en,cn-en,en-cn,en-zh,enzh,en_zh,'
-                  + 'chinese,english,double,dual,bi,bilingual,双语,中英,英中,中英双语,';
-        function isSibling(key) {
-            key = String(key);
-            if (dec(key.slice(0, key.lastIndexOf('/') + 1)) !== dir) return false;   // 仅同目录（解码后比较）
-            var fn = dec(key.split('/').pop() || '');
-            var ext = (fn.indexOf('.') > -1 ? fn.split('.').pop() : '').toLowerCase();
-            if (SUBTITLE_EXTS.indexOf(ext) < 0) return false;                   // 必须是字幕扩展名
-            var stem = fn.replace(/\.[^.]+$/, '').toLowerCase();
-            if (stem === baseLo) return true;
-            var seps = ['.', '_', '-', ' '];
-            for (var si = 0; si < seps.length; si++) {
-                var cut = baseLo + seps[si];
-                if (stem.indexOf(cut) !== 0) continue;
-                var suf = stem.slice(cut.length);
-                if (suf && LANGS.indexOf(',' + suf + ',') >= 0) return true;
-            }
-            return false;
-        }
+        // 【v2.9.14】口径对齐 _isSiblingSubKey（任意后缀变体）：engchs / 自定义标签 /
+        // 双语等旧猜词表外的后缀不再漏删，删音频缓存时不再残留幽灵字幕
+        function isSibling(key) { return _isSiblingSubKey(key, audioUrl); }
         try {
             var keys = [];
             var tx = db.transaction(IDB_SUB_STORE, 'readonly');
@@ -5462,10 +5755,68 @@ function _pushSubIndex(base, url, ext) {
 function _subExtPrio(ext) {
     return ext === 'lrc' ? 0 : (ext === 'srt' ? 1 : (ext === 'ass' ? 2 : 3));
 }
-var _SUB_LANG_SUFFIXES = ['zh', 'chs', 'cht', 'cn', 'en', 'eng', 'zh-cn', 'zhcn', 'zh_cn', 'zh-en',
-                          'zhen', 'zh_en', 'cn-en', 'en-cn', 'en-zh', 'enzh', 'en_zh', 'bilingual', '双语', '中英', '英中', '中英双语'];
+/* 【v2.9.14】任意后缀变体通用匹配（取代 v2.8.0 固定猜词表 _SUB_LANG_SUFFIXES）：
+   旧表只认 zh/chs/en/双语 等枚举，engchs 这类复合标签完全匹配不上 ——
+   "主文件名.srt + .eng.srt + .engchs.srt + .chs.srt" 4 个字幕只见 3 个。
+   新口径：字幕主名 = 音频主名 + 一个分隔符（. _ - 空格）+ 任意标签。
+   标签须非空、不含 "." 与空格（防 "01 extra.zh" 误认成 01 的变体；
+   含 "-" / "_" 的 zh-cn / en_zh 等复合语言标签正常识别）。 */
+function _subVarTagOfKey(kLow, lowBase) {
+    kLow = String(kLow || '').toLowerCase();
+    lowBase = String(lowBase || '').toLowerCase();
+    if (!lowBase || kLow === lowBase || kLow.length <= lowBase.length + 1) return null;
+    if (kLow.indexOf(lowBase) !== 0) return null;
+    var sep = kLow.charAt(lowBase.length);
+    if (sep !== '.' && sep !== '_' && sep !== '-' && sep !== ' ') return null;
+    var tag = kLow.slice(lowBase.length + 1);
+    if (!tag || tag.indexOf('.') >= 0 || tag.indexOf(' ') >= 0) return null;
+    return tag;
+}
+// 【v2.9.14】曲目主名（无扩展名）提取：优先用曲目名（目录 JSON 原始文件名），无则从 URL 解码
+function _subTagBaseOf(trackName, trackUrl) {
+    var b = String(trackName || '').replace(/\.[^.]+$/, '');
+    if (!b) {
+        var fn = '';
+        try { fn = decodeURIComponent(String(trackUrl || '').split('/').pop() || ''); } catch(e) { fn = String(trackUrl || '').split('/').pop() || ''; }
+        b = fn.replace(/\.[^.]+$/, '');
+    }
+    return b;
+}
+// 【v2.9.14】候选字幕 URL → 类型标签：主文件名.engchs.srt → 'engchs'；主文件名.srt → ''（原文）
+function _subTagForUrl(url, tagBase) {
+    var fn = '';
+    try { fn = decodeURIComponent(String(url).split('/').pop() || ''); } catch(e) { fn = String(url).split('/').pop() || ''; }
+    var stemL = fn.replace(/\.(lrc|srt|ass)$/i, '').toLowerCase();
+    var low = String(tagBase || '').toLowerCase();
+    if (!low || stemL === low) return '';
+    var t = _subVarTagOfKey(stemL, low);
+    return t ? t : stemL;   // 命名对不上（如改过主名）：整 stem 兑底，仍可展示与切换
+}
+// 【v2.9.14】候选排序比较器：.lrc > .srt > .ass，同格式文件名短者优先
+function _subByPrio(a, b) {
+    var d = _subExtPrio(a.ext) - _subExtPrio(b.ext);
+    if (d) return d;
+    return a.url.length - b.url.length;
+}
+// 【v2.9.14】按"默认字幕类型"重排候选（稳定排序，未命中原相对顺序不变）：
+//   'auto' 不动；'exact' = 无后缀原文优先；任意标签 = 命中该标签者提到最前
+function _applySubDefaultOrder(cands, trackName, trackUrl) {
+    if (!cands || cands.length < 2 || _subDefaultType === 'auto') return cands;
+    var pref = _subDefaultType === 'exact' ? '' : String(_subDefaultType).toLowerCase();
+    var base = _subTagBaseOf(trackName, trackUrl);
+    var scored = [];
+    for (var i = 0; i < cands.length; i++) {
+        var tag = _subTagForUrl(cands[i], base);
+        scored.push({ u: cands[i], k: i, hit: (tag === pref ? 0 : 1) });
+    }
+    scored.sort(function(a, b) { return a.hit - b.hit || a.k - b.k; });
+    var out = [];
+    for (var j = 0; j < scored.length; j++) out.push(scored[j].u);
+    return out;
+}
 // 音频 base → 全部匹配字幕 URL（按优先级排序）：
-//   ① 文件名与音频完全同名（无语言后缀）优先；② 组内 .lrc > .srt > .ass；③ 文件名短者优先
+//   ① 文件名与音频完全同名（无语言/类型后缀）优先；② 组内 .lrc > .srt > .ass；
+//   ③ 变体组按类型标签名稳定排序（不再随目录文件顺序漂移）
 function _matchSubUrlsForBase(aBase) {
     if (!aBase) return [];
     var low = String(aBase).toLowerCase();
@@ -5476,20 +5827,17 @@ function _matchSubUrlsForBase(aBase) {
         if (key === aBase) { exact = exact.concat(arr); continue; }
         var kl = String(key).toLowerCase();
         if (kl === low) { exact = exact.concat(arr); continue; }
-        for (var li = 0; li < _SUB_LANG_SUFFIXES.length; li++) {
-            var suf = _SUB_LANG_SUFFIXES[li];
-            if (kl === low + '.' + suf || kl === low + '_' + suf || kl === low + '-' + suf || kl === low + ' ' + suf) {
-                variant = variant.concat(arr);
-                break;
-            }
-        }
+        // 【v2.9.14】任意后缀变体（eng / chs / engchs / 双语 / 自定义标签）
+        if (_subVarTagOfKey(kl, low)) variant = variant.concat(arr);
     }
-    var byPrio = function(a, b) {
-        var d = _subExtPrio(a.ext) - _subExtPrio(b.ext);
+    exact.sort(_subByPrio);
+    variant.sort(function(a, b) {
+        var d = _subByPrio(a, b);
         if (d) return d;
+        var ta = _subTagForUrl(a.url, aBase), tb = _subTagForUrl(b.url, aBase);
+        if (ta !== tb) return ta < tb ? -1 : 1;
         return a.url.length - b.url.length;
-    };
-    exact.sort(byPrio); variant.sort(byPrio);
+    });
     var all = exact.concat(variant);
     var out = [], seen = {};
     for (var k = 0; k < all.length; k++) {
